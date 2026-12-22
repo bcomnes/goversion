@@ -134,6 +134,42 @@ func TestCLIPublishToLocalRemote(t *testing.T) {
 	}
 }
 
+func TestCLIPublishSkipsV0MajorBranch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not available")
+	}
+	workDir, remoteDir := initPublishTestRepo(t, "example.com/acme/tool", "0.2.3")
+	args := []string{"-workdir", workDir, "-no-release", "-no-proxy", "-major-branch"}
+	for _, mode := range []string{"dry run", "publish"} {
+		t.Run(mode, func(t *testing.T) {
+			publishArgs := args
+			if mode == "dry run" {
+				publishArgs = append(publishArgs, "-dry")
+			}
+			var output, progress bytes.Buffer
+			if code := runPublishCommand(publishArgs, &output, &progress); code != 0 {
+				t.Fatalf("publish exited with %d:\n%s\n%s", code, output.String(), progress.String())
+			}
+			if !strings.Contains(progress.String(), "Notice: moving major branches start at v1 because v0 releases may break compatibility") {
+				t.Errorf("missing v0 notice:\n%s", progress.String())
+			}
+			if !strings.Contains(output.String(), "Major:   skipped") {
+				t.Errorf("expected major branch to be skipped:\n%s", output.String())
+			}
+			if local := runTestCmd(t, workDir, "git", "for-each-ref", "refs/heads/v0"); local != "" {
+				t.Errorf("unexpected local v0 ref: %s", local)
+			}
+			if remote := runTestCmd(t, workDir, "git", "--git-dir", remoteDir, "for-each-ref", "refs/heads/v0"); remote != "" {
+				t.Errorf("unexpected remote v0 ref: %s", remote)
+			}
+		})
+	}
+	head := runTestCmd(t, workDir, "git", "rev-parse", "HEAD")
+	if tag := runTestCmd(t, workDir, "git", "--git-dir", remoteDir, "rev-parse", "refs/tags/v0.2.3^{commit}"); tag != head {
+		t.Errorf("published tag points to %s, want %s", tag, head)
+	}
+}
+
 func TestCLIPublishTaggedRevision(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not available")

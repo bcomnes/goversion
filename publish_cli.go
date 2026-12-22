@@ -37,7 +37,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	dryRun := flags.Bool("dry", false, "Validate preconditions and preview publishing without executing hooks or changing remote state")
 	noProxy := flags.Bool("no-proxy", false, "Push and create the GitHub release without seeding a Go module proxy")
 	noRelease := flags.Bool("no-release", false, "Push and seed the Go proxy without creating a GitHub Release or uploading assets")
-	majorBranch := flags.Bool("major-branch", false, "Create or advance the moving vN branch after all other publish steps succeed")
+	majorBranch := flags.Bool("major-branch", false, "Create or advance the moving vN branch for v1 and later after the release and proxy steps succeed")
 	help := flags.Bool("help", false, "Show publish help and exit")
 	flags.Usage = func() { printPublishUsage(flags.Output(), flags) }
 
@@ -309,7 +309,8 @@ Publishes an existing goversion commit and tag as a Go module.
 The command validates local and remote preconditions, optionally runs -pre-publish, atomically publishes incomplete Git refs, creates or reuses a GitHub Release through gh when available, optionally uploads release assets, seeds the Go module proxy, and optionally runs -post-publish.
 With -tag, it reads release metadata from the tagged commit and does not push the current branch.
 Hooks and release assets still use the configured working directory.
-With -major-branch (incompatible with -tag), it creates or advances the moving vN branch used by GitHub Actions after the release and proxy steps succeed.
+With -major-branch (incompatible with -tag), it creates or advances the moving vN branch for v1 and later after the release and proxy steps succeed.
+For v0 releases, it prints a notice and skips the moving branch.
 
 With -dry, goversion publish acts as a fail-early preflight check: it exits non-zero on any local or remote precondition failure without executing hooks or mutating remote state.
 Hook commands receive GOVERSION_VERSION, GOVERSION_TAG, GOVERSION_COMMIT, GOVERSION_BRANCH, GOVERSION_MODULE_PATH, and GOVERSION_DRY_RUN.

@@ -327,7 +327,7 @@ Once validated, `goversion`:
 2. Atomically pushes branch and version-tag refs that are not already published.
 3. Creates or resumes a GitHub Release draft, uploads configured assets, and publishes the draft only after the uploads succeed.
 4. Downloads and verifies the module through the Go proxy.
-5. Optionally updates the moving `vN` branch when `-major-branch` is enabled.
+5. Optionally updates the moving `vN` branch for `v1` and later when `-major-branch` is enabled.
 6. Optionally runs `-post-publish <cmd>` after publishing completes.
 
 #### Publish an existing tag after `HEAD` advances
@@ -389,7 +389,7 @@ As with standard publishing, explicit `-tag` cannot be combined with `-major-bra
 | `-no-release` | Skip the GitHub Release and release asset uploads. |
 | `-no-proxy` | Skip proxy access, for example for a private module. |
 | `-timeout 5m` | Change the two-minute per-command timeout; `-timeout=-1s` disables it. |
-| `-major-branch` | Update a moving `vN` branch for GitHub Action consumers after publishing succeeds. |
+| `-major-branch` | Update a moving `vN` branch for GitHub Action consumers for `v1` and later. |
 | `-pre-publish cmd` | Run a shell command after preflight validation and before `git push`. |
 | `-post-publish cmd` | Run a shell command after publishing completes. |
 | `-release-asset path` | Repeatable file path or glob pattern uploaded to the GitHub Release via `gh release upload --clobber`. |
@@ -497,6 +497,7 @@ goversion publish -major-branch
 ```
 
 The `vN` branch is derived from the release version and updated only after the release and proxy steps succeed.
+For `v0` releases, goversion prints a notice and skips updating the moving branch because any `v0` release may break compatibility.
 A force-with-lease pinned to the remote value observed during preflight protects against overwriting concurrent updates.
 
 ### Library Usage

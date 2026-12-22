@@ -70,7 +70,8 @@ type PublishOptions struct {
 	FinalizeRelease bool
 	// ExpectedReleaseAssets lists exact uploaded asset names required for finalization.
 	ExpectedReleaseAssets []string
-	// MajorBranch publishes a moving vN branch for GitHub Action consumers.
+	// MajorBranch publishes a moving vN branch for GitHub Action consumers starting at v1.
+	// For v0 releases, it skips the moving branch and reports a notice to Progress.
 	MajorBranch bool
 	// PrePublish is an optional shell command run after preflight validation and before pushing Git refs.
 	// It receives GOVERSION_VERSION, GOVERSION_TAG, GOVERSION_COMMIT, GOVERSION_BRANCH,
@@ -337,7 +338,6 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		}
 	}
 
-	updateMajor := options.MajorBranch && !options.StageRelease
 	if options.Tag != "" && options.MajorBranch {
 		return meta, errors.New("tagged publishing cannot be combined with major branch publishing")
 	}
@@ -367,6 +367,10 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	meta.ModulePath = modulePath
 	meta.Version = version
 	meta.MajorBranch = semver.Major(version)
+	updateMajor := options.MajorBranch && !options.StageRelease && meta.MajorBranch != "v0"
+	if options.MajorBranch && meta.MajorBranch == "v0" {
+		publishProgress(options.Progress, "Notice: moving major branches start at v1 because v0 releases may break compatibility")
+	}
 
 	publishProgress(options.Progress, "Inspecting local and remote Git state")
 	if options.Tag == "" {
@@ -424,12 +428,12 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 			return meta, nil
 		}
 		planPublishProxy(&meta, options.NoProxy)
-		if options.MajorBranch {
+		if updateMajor {
 			publishProgress(options.Progress, "Validating moving major branch publication (dry run)")
 		} else {
 			publishProgress(options.Progress, "Skipping moving major branch")
 		}
-		if err := publishMajorBranch(ctx, workDir, &meta, gitState, runner, true, options.MajorBranch); err != nil {
+		if err := publishMajorBranch(ctx, workDir, &meta, gitState, runner, true, updateMajor); err != nil {
 			return meta, err
 		}
 		meta.PostPublishStatus = planPublishHook(options.PostPublish)
@@ -508,12 +512,12 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if err := seedPublishProxy(ctx, proxyWorkDir, proxy, &meta, runner, options.Progress, options.NoProxy); err != nil {
 		return meta, err
 	}
-	if options.MajorBranch {
+	if updateMajor {
 		publishProgress(options.Progress, "Publishing moving major branch")
 	} else {
 		publishProgress(options.Progress, "Skipping moving major branch")
 	}
-	if err := publishMajorBranch(ctx, workDir, &meta, gitState, runner, false, options.MajorBranch); err != nil {
+	if err := publishMajorBranch(ctx, workDir, &meta, gitState, runner, false, updateMajor); err != nil {
 		return meta, err
 	}
 

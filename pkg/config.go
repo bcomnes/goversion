@@ -51,7 +51,7 @@ type PublishConfig struct {
 	NoProxy *bool `json:"noProxy,omitempty"`
 	// NoRelease disables GitHub Release creation and asset uploads by default when true.
 	NoRelease *bool `json:"noRelease,omitempty"`
-	// MajorBranch publishes the moving vN branch by default when true.
+	// MajorBranch publishes the moving vN branch by default when true for v1 and later.
 	MajorBranch *bool `json:"majorBranch,omitempty"`
 	// PrePublish is the default shell command run after preflight validation and before pushing Git refs.
 	PrePublish string `json:"prePublish,omitempty"`
