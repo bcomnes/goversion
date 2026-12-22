@@ -243,3 +243,56 @@ func TestCLIConfigWorkDirResolvedFromConfigBaseDir(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIClearRepeatableConfigSlicesWithEmptyFlag(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not available")
+	}
+
+	workDir, _ := initPublishTestRepo(t, "example.com/acme/tool", "1.2.3")
+	if err := os.MkdirAll(filepath.Join(workDir, ".config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(workDir, "meta.txt"), []byte("version: 1.2.3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configContent := `{
+		"bumpFiles": ["meta.txt"],
+		"publish": {
+			"noRelease": true,
+			"noProxy": true,
+			"releaseAssets": ["dist/*.tar.gz"],
+			"releaseAssetsDir": "dist"
+		}
+	}`
+	if err := os.WriteFile(filepath.Join(workDir, ".config", "goversion.json"), []byte(configContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestCmd(t, workDir, "git", "add", ".")
+	runTestCmd(t, workDir, "git", "commit", "--amend", "--no-edit")
+	runTestCmd(t, workDir, "git", "tag", "-f", "v1.2.3")
+
+	// Clearing bumpFiles with -bump-file="" excludes meta.txt from dry run.
+	bumpCmd := exec.Command(os.Args[0], "-dry", "-bump-file=", "patch")
+	bumpCmd.Dir = workDir
+	bumpCmd.Env = append(os.Environ(), "GO_HELPER_PROCESS=1")
+	bumpOut, err := bumpCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("dry bump with -bump-file= failed: %v\n%s", err, bumpOut)
+	}
+	if strings.Contains(string(bumpOut), "meta.txt") {
+		t.Fatalf("expected -bump-file= to clear config bumpFiles:\n%s", bumpOut)
+	}
+
+	// Clearing releaseAssets and releaseAssetsDir with empty flags succeeds without failing on missing dist/.
+	pubCmd := exec.Command(os.Args[0], "publish", "-release-asset=", "-release-assets-dir=")
+	pubCmd.Dir = workDir
+	pubCmd.Env = append(os.Environ(), "GO_HELPER_PROCESS=1")
+	pubOut, err := pubCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("publish with -release-asset= -release-assets-dir= failed: %v\n%s", err, pubOut)
+	}
+	if strings.Contains(string(pubOut), "Assets:") {
+		t.Fatalf("expected cleared release assets to omit Assets line:\n%s", pubOut)
+	}
+}

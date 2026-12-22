@@ -13,11 +13,32 @@ import (
 type githubReleaseOptions struct {
 	disabled         bool
 	dryRun           bool
+	authVerified     bool
 	assetsConfigured bool
 	assetPatterns    []string
 	assetsDir        string
 	resolvedAssets   []string
 	progress         io.Writer
+}
+
+// preflightGitHubReleaseAuth verifies that gh is installed and authenticated for remoteURL.
+// It is used to fail early before running expensive pre-publish builds when release assets are configured.
+func preflightGitHubReleaseAuth(ctx context.Context, workDir, remoteURL string, runner publishCommandRunner) error {
+	if _, err := runner.LookPath("gh"); err != nil {
+		return errors.New("release assets are configured, but gh was not found; install GitHub CLI and run gh auth login, or disable GitHub Release creation to skip asset uploads")
+	}
+	authArgs := []string{"auth", "status"}
+	if host := gitRemoteHost(remoteURL); host != "" {
+		authArgs = append(authArgs, "--hostname", host)
+	}
+	authOutput, err := runner.Run(ctx, workDir, nil, "gh", authArgs...)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
+		}
+		return publishCommandError("check GitHub authentication (required when release assets are configured; run gh auth login or disable GitHub Release creation)", authOutput, err, "gh", authArgs...)
+	}
+	return nil
 }
 
 // publishGitHubRelease plans, creates, or reuses the GitHub Release for meta.Tag
@@ -34,30 +55,38 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 	} else {
 		publishProgress(opts.progress, "Creating or reusing GitHub Release")
 	}
-	if _, err := runner.LookPath("gh"); err != nil {
-		meta.ReleaseStatus = PublishStepSkipped
-		meta.ReleaseAssetsStatus = PublishStepSkipped
-		meta.Warnings = append(meta.Warnings, "GitHub release skipped because gh was not found; install GitHub CLI and run gh auth login before publishing the release")
-		return nil
-	}
+	if !opts.authVerified {
+		if _, err := runner.LookPath("gh"); err != nil {
+			if opts.assetsConfigured {
+				return errors.New("release assets are configured, but gh was not found; install GitHub CLI and run gh auth login, or disable GitHub Release creation to skip asset uploads")
+			}
+			meta.ReleaseStatus = PublishStepSkipped
+			meta.ReleaseAssetsStatus = PublishStepSkipped
+			meta.Warnings = append(meta.Warnings, "GitHub release skipped because gh was not found; install GitHub CLI and run gh auth login before publishing the release")
+			return nil
+		}
 
-	authArgs := []string{"auth", "status"}
-	if host := gitRemoteHost(remoteURL); host != "" {
-		authArgs = append(authArgs, "--hostname", host)
-	}
-	authOutput, err := runner.Run(ctx, workDir, nil, "gh", authArgs...)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
+		authArgs := []string{"auth", "status"}
+		if host := gitRemoteHost(remoteURL); host != "" {
+			authArgs = append(authArgs, "--hostname", host)
 		}
-		meta.ReleaseStatus = PublishStepSkipped
-		meta.ReleaseAssetsStatus = PublishStepSkipped
-		warning := "GitHub release skipped because gh authentication failed; run gh auth login and retry"
-		if detail := strings.TrimSpace(string(authOutput)); detail != "" {
-			warning += ": " + detail
+		authOutput, err := runner.Run(ctx, workDir, nil, "gh", authArgs...)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
+			}
+			if opts.assetsConfigured {
+				return publishCommandError("check GitHub authentication (required when release assets are configured; run gh auth login or disable GitHub Release creation)", authOutput, err, "gh", authArgs...)
+			}
+			meta.ReleaseStatus = PublishStepSkipped
+			meta.ReleaseAssetsStatus = PublishStepSkipped
+			warning := "GitHub release skipped because gh authentication failed; run gh auth login and retry"
+			if detail := strings.TrimSpace(string(authOutput)); detail != "" {
+				warning += ": " + detail
+			}
+			meta.Warnings = append(meta.Warnings, warning)
+			return nil
 		}
-		meta.Warnings = append(meta.Warnings, warning)
-		return nil
 	}
 
 	repoArgs := []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}

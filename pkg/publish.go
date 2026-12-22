@@ -363,6 +363,18 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if err := ctx.Err(); err != nil {
 		return meta, err
 	}
+	githubAuthVerified := false
+	if !options.NoRelease && assetsConfigured {
+		publishProgress(options.Progress, "Checking GitHub CLI authentication")
+		if err := preflightGitHubReleaseAuth(ctx, workDir, gitState.remoteURL, runner); err != nil {
+			return meta, err
+		}
+		githubAuthVerified = true
+	}
+
+	if err := ctx.Err(); err != nil {
+		return meta, err
+	}
 	meta.PrePublishStatus, err = runPublishHook(ctx, "pre-publish", options.PrePublish, workDir, meta, runner, options.Progress)
 	if err != nil {
 		return meta, err
@@ -389,6 +401,7 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if err := publishGitHubRelease(ctx, workDir, gitState.remoteURL, &meta, runner, githubReleaseOptions{
 		disabled:         options.NoRelease,
 		dryRun:           false,
+		authVerified:     githubAuthVerified,
 		assetsConfigured: assetsConfigured,
 		resolvedAssets:   resolvedAssets,
 		progress:         options.Progress,

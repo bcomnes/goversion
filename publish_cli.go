@@ -153,7 +153,9 @@ func applyPublishConfig(options *goversion.PublishOptions, cfg goversion.Config,
 	if !setFlags["post-publish"] && cfg.Publish.PostPublish != "" {
 		options.PostPublish = cfg.Publish.PostPublish
 	}
-	if !setFlags["release-asset"] && len(cfg.Publish.ReleaseAssets) > 0 {
+	if setFlags["release-asset"] {
+		options.ReleaseAssets = normalizeRepeatableFlag(options.ReleaseAssets)
+	} else if len(cfg.Publish.ReleaseAssets) > 0 {
 		options.ReleaseAssets = append([]string(nil), cfg.Publish.ReleaseAssets...)
 	}
 	if !setFlags["release-assets-dir"] && cfg.Publish.ReleaseAssetsDir != "" {

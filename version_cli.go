@@ -139,10 +139,14 @@ func applyVersionConfig(options *goversion.VersionOptions, cfg goversion.Config,
 	if !setFlags["version-file"] && cfg.VersionFile != "" {
 		options.VersionFile = cfg.VersionFile
 	}
-	if !setFlags["file"] && len(cfg.Files) > 0 {
+	if setFlags["file"] {
+		options.ExtraFiles = normalizeRepeatableFlag(options.ExtraFiles)
+	} else if len(cfg.Files) > 0 {
 		options.ExtraFiles = append([]string(nil), cfg.Files...)
 	}
-	if !setFlags["bump-file"] && len(cfg.BumpFiles) > 0 {
+	if setFlags["bump-file"] {
+		options.BumpFiles = normalizeRepeatableFlag(options.BumpFiles)
+	} else if len(cfg.BumpFiles) > 0 {
 		options.BumpFiles = append([]string(nil), cfg.BumpFiles...)
 	}
 	if !setFlags["post-bump"] && cfg.PostBump != "" {

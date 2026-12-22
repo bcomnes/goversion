@@ -361,6 +361,7 @@ This makes `goversion publish -dry` safe to run before expensive local binary bu
 
 `-pre-publish <cmd>` runs after preflight validation and before `git push`, so a failed test suite or binary build aborts cleanly before mutating remote state.
 `-post-publish <cmd>` runs after publishing completes, for notifying downstream package managers or running post-release automation.
+The `-timeout` limit (default `2m`) applies to `-pre-publish` and `-post-publish` commands as well; projects running heavier local builds should increase `publish.timeout` (for example `"10m"` or `"-1s"` to disable it).
 Both hooks execute in the working directory through the platform shell (`sh -c` on Unix, `cmd /C` on Windows) and receive these structured environment variables:
 
 - `GOVERSION_VERSION`: Semantic version without a leading `v` prefix (for example `1.2.3`).
@@ -373,6 +374,7 @@ Both hooks execute in the working directory through the platform shell (`sh -c` 
 #### Release asset uploads
 
 Use repeatable `-release-asset <path-or-glob>` flags or `-release-assets-dir <dir>` to attach release artifacts (such as tarballs and `SHA256SUMS.txt`) to the GitHub Release via `gh release upload <tag> --repo <repo> --clobber`.
+When release assets are configured and `-no-release` is not set, `goversion publish` verifies `gh` availability and authentication before running `-pre-publish` so missing GitHub auth fails early rather than after a local build.
 Assets are resolved after `-pre-publish` completes and before `git push`, so missing artifacts abort cleanly before remote state changes.
 Duplicate asset paths are deduplicated automatically, while distinct paths with colliding basenames are rejected.
 Asset uploads are skipped under `-no-release` and previewed under `-dry` (warning without failing if assets have not been built yet).
@@ -387,7 +389,7 @@ Discovery searches from the working directory up to the enclosing Git repository
 3. `.goversion.json`
 
 Explicit CLI flags always override values loaded from the config file.
-Pass `-config <path>` to load a specific file or `-config=""` to ignore repository config files.
+Pass `-config <path>` to load a specific file or `-config=""` to ignore repository config files, and pass an empty value such as `-pre-publish=""`, `-release-assets-dir=""`, `-release-asset=""`, `-file=""`, or `-bump-file=""` to clear a configured default.
 Unknown keys (such as `$schema` or CI-only fields) are ignored so local releases and CI workflows can share a single config file.
 `workDir` is resolved relative to the config file's project directory (the parent of `.config/` when placed inside `.config/`), and all other relative paths are resolved relative to the effective working directory.
 

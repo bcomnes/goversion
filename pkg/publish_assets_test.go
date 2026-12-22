@@ -92,10 +92,10 @@ func TestPublishUploadsReleaseAssets(t *testing.T) {
 
 	runner := preflightRunnerWithRefs(t, dir, head, tag, remoteURL, "", "")
 	runner.commands = append(runner.commands,
+		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: "git", args: []string{"push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + tag + ":refs/tags/" + tag}},
 		remoteTagCommand(tag, head),
 		remoteBranchCommand(head),
-		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
 		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool"}, out: releaseURL + "\n"},
@@ -125,6 +125,9 @@ func TestPublishMissingAssetsAbortsBeforePush(t *testing.T) {
 	head := "4444444444444444444444444444444444444444"
 	tag := "v1.2.3"
 	runner := preflightRunnerWithRefs(t, dir, head, tag, "git@github.com:acme/tool.git", "", "")
+	runner.commands = append(runner.commands,
+		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
+	)
 
 	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:       dir,
@@ -195,9 +198,9 @@ func TestPublishUploadsReleaseAssetsOnReusedRelease(t *testing.T) {
 
 	runner := preflightRunnerWithRefs(t, dir, head, tag, remoteURL, head, head)
 	runner.commands = append(runner.commands,
+		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		remoteTagCommand(tag, head),
 		remoteBranchCommand(head),
-		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: releaseURL + "\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", "github.com/acme/tool", "--clobber", "--", filepath.Join("dist", "app.tar.gz")}},
@@ -248,11 +251,11 @@ func TestPublishPrePublishGeneratesReleaseAssets(t *testing.T) {
 
 	base := preflightRunnerWithRefs(t, dir, head, tag, remoteURL, "", "")
 	base.commands = append(base.commands,
+		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: shell, args: []string{shellFlag, "build-assets"}, env: wantEnv},
 		publishTestCommand{name: "git", args: []string{"push", "--atomic", "origin", "HEAD:refs/heads/main", "refs/tags/" + tag + ":refs/tags/" + tag}},
 		remoteTagCommand(tag, head),
 		remoteBranchCommand(head),
-		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
 		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool"}, out: releaseURL + "\n"},
@@ -281,4 +284,49 @@ func TestPublishPrePublishGeneratesReleaseAssets(t *testing.T) {
 	if !reflect.DeepEqual(meta.ReleaseAssets, []string{filepath.Join("dist", "generated.tar.gz")}) {
 		t.Fatalf("unexpected uploaded assets: %v", meta.ReleaseAssets)
 	}
+}
+
+func TestPublishReleaseAssetsFailBeforePrePublishWhenGHUnavailable(t *testing.T) {
+	dir := writePublishFixture(t, "example.com/acme/tool", "1.2.3")
+	head := "8888888888888888888888888888888888888888"
+	tag := "v1.2.3"
+	remoteURL := "git@github.com:acme/tool.git"
+
+	t.Run("gh missing fails before pre-publish", func(t *testing.T) {
+		runner := preflightRunnerWithRefs(t, dir, head, tag, remoteURL, "", "")
+		runner.lookErr = errors.New("not found")
+
+		meta, err := publish(context.Background(), PublishOptions{
+			WorkDir:          dir,
+			PrePublish:       "expensive-build",
+			ReleaseAssetsDir: "dist",
+		}, runner)
+		if err == nil || !strings.Contains(err.Error(), "gh was not found") {
+			t.Fatalf("expected missing gh error, got %v", err)
+		}
+		runner.done()
+		if meta.PrePublishStatus != PublishStepPending {
+			t.Fatalf("expected pre-publish not to run, got %q", meta.PrePublishStatus)
+		}
+	})
+
+	t.Run("gh unauthenticated fails before pre-publish", func(t *testing.T) {
+		runner := preflightRunnerWithRefs(t, dir, head, tag, remoteURL, "", "")
+		runner.commands = append(runner.commands,
+			publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}, out: "not logged in\n", err: errors.New("exit 1")},
+		)
+
+		meta, err := publish(context.Background(), PublishOptions{
+			WorkDir:       dir,
+			PrePublish:    "expensive-build",
+			ReleaseAssets: []string{"dist/*.tar.gz"},
+		}, runner)
+		if err == nil || !strings.Contains(err.Error(), "check GitHub authentication") {
+			t.Fatalf("expected gh auth error, got %v", err)
+		}
+		runner.done()
+		if meta.PrePublishStatus != PublishStepPending {
+			t.Fatalf("expected pre-publish not to run, got %q", meta.PrePublishStatus)
+		}
+	})
 }

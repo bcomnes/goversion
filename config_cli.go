@@ -40,3 +40,12 @@ func resolveConfigWorkDir(configPath, workDir string) string {
 	}
 	return filepath.Join(baseDir, workDir)
 }
+
+// normalizeRepeatableFlag treats a single empty value (such as -release-asset="")
+// as an explicit clear of a repeatable flag slice.
+func normalizeRepeatableFlag(values []string) []string {
+	if len(values) == 1 && strings.TrimSpace(values[0]) == "" {
+		return nil
+	}
+	return values
+}
