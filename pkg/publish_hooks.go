@@ -13,7 +13,7 @@ func publishHookEnv(meta PublishMeta, dryRun bool) []string {
 	return []string{
 		"GOVERSION_VERSION=" + strings.TrimPrefix(meta.Version, "v"),
 		"GOVERSION_TAG=" + meta.Tag,
-		"GOVERSION_COMMIT=" + meta.HeadCommit,
+		"GOVERSION_COMMIT=" + meta.ReleaseCommit,
 		"GOVERSION_BRANCH=" + meta.Branch,
 		"GOVERSION_MODULE_PATH=" + meta.ModulePath,
 		"GOVERSION_DRY_RUN=" + strconv.FormatBool(dryRun),

@@ -51,6 +51,9 @@ func seedPublishProxy(ctx context.Context, moduleDir, proxy string, meta *Publis
 		return fmt.Errorf("create isolated Go module cache: %w", err)
 	}
 	defer os.RemoveAll(moduleCache)
+	if moduleDir == "" {
+		moduleDir = moduleCache
+	}
 
 	const maxAttempts = 3
 	moduleVersion := meta.ModulePath + "@" + meta.Version

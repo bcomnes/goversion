@@ -1,6 +1,8 @@
 package main
 
 import (
+	"archive/zip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ func TestCLIPublishHelp(t *testing.T) {
 		"goversion publish [options]",
 		"-timeout duration",
 		"-major-branch",
+		"-tag string",
 		"-pre-publish string",
 		"-post-publish string",
 		"-release-asset value",
@@ -115,6 +118,144 @@ func TestCLIPublishToLocalRemote(t *testing.T) {
 	if advancedMajor != advancedHead {
 		t.Fatalf("moving major branch was not advanced: got %s, want %s", advancedMajor, advancedHead)
 	}
+}
+
+func TestCLIPublishTaggedRevision(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not available")
+	}
+	workDir, remoteDir := initPublishTestRepo(t, "example.com/acme/tool", "1.2.3")
+	git := func(args ...string) string {
+		t.Helper()
+		return runTestCmd(t, workDir, append([]string{"git"}, args...)...)
+	}
+	remoteRefs := func() string { return git("--git-dir", remoteDir, "show-ref") }
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(workDir, path), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const tag = "tools/v1.2.3"
+	if err := os.Mkdir(filepath.Join(workDir, "tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write("tools/go.mod", "module example.com/acme/tool/tools\n\ngo 1.25\n")
+	write("tools/version.go", "package tools\nconst Version = \"1.2.3\"\n")
+	git("add", "tools")
+	git("commit", "-m", "tagged module")
+	git("tag", "-a", "-m", "nested release", tag)
+	releaseCommit := git("rev-parse", "HEAD")
+	tagObject := git("rev-parse", "refs/tags/"+tag)
+	git("push", "origin", "HEAD:refs/heads/release-test")
+	initialRefs := remoteRefs()
+
+	write("tools/go.mod", "module example.com/acme/different/v2\n\ngo 1.25\n")
+	write("tools/version.go", "package tools\nconst Version = \"2.0.0\"\n")
+	git("add", "tools")
+	git("commit", "-m", "later module metadata")
+	head := git("rev-parse", "HEAD")
+
+	publishTag := func(tag string, extra ...string) (string, error) {
+		t.Helper()
+		args := append([]string{"publish", "-workdir", "tools", "-tag", tag, "-no-release", "-no-proxy"}, extra...)
+		cmd := exec.Command(os.Args[0], args...)
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(), "GO_HELPER_PROCESS=1")
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	if out, err := publishTag(""); err == nil || !strings.Contains(out, "requires a non-empty local tag name") {
+		t.Fatalf("expected an explicit empty tag to fail: %v\n%s", err, out)
+	}
+	git("tag", "tools/v1.2.4", releaseCommit)
+	if out, err := publishTag("tools/v1.2.4", "-dry"); err == nil || !strings.Contains(out, "does not match release metadata") {
+		t.Fatalf("expected mismatched tag to fail: %v\n%s", err, out)
+	}
+	if out, err := publishTag(tag, "-major-branch"); err == nil || !strings.Contains(out, "cannot be combined") {
+		t.Fatalf("expected incompatible options to fail: %v\n%s", err, out)
+	}
+	out, err := publishTag(tag, "-dry")
+	if err != nil {
+		t.Fatalf("tag dry run failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{"Module:  example.com/acme/tool/tools", "Version: v1.2.3", "Commit:  " + releaseCommit, "Branch:  skipped", "Tag:     would publish tag", "Proxy:   skipped"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run missing %q:\n%s", want, out)
+		}
+	}
+	if refs := remoteRefs(); refs != initialRefs {
+		t.Fatalf("dry run or rejected publish changed remote refs:\n%s", refs)
+	}
+
+	git("push", "origin", head+":refs/tags/"+tag)
+	conflictingRefs := remoteRefs()
+	if out, err := publishTag(tag); err == nil || !strings.Contains(out, "not release commit "+releaseCommit) {
+		t.Fatalf("expected remote tag conflict: %v\n%s", err, out)
+	}
+	if refs := remoteRefs(); refs != conflictingRefs {
+		t.Fatalf("conflict changed remote refs:\n%s", refs)
+	}
+	git("push", "origin", ":refs/tags/"+tag)
+
+	if out, err := publishTag(tag); err != nil {
+		t.Fatalf("tag publish failed: %v\n%s", err, out)
+	}
+	if refs := remoteRefs(); refs != initialRefs+"\n"+tagObject+" refs/tags/"+tag {
+		t.Fatalf("expected only the annotated tag to be added, got:\n%s", refs)
+	}
+	if got := git("rev-parse", "HEAD"); got != head {
+		t.Fatalf("local HEAD moved from %s to %s", head, got)
+	}
+	if out, err := publishTag(tag); err != nil || !strings.Contains(out, "Tag:     already current") {
+		t.Fatalf("expected matching remote tag to be reused: %v\n%s", err, out)
+	}
+
+	proxy := taggedTestProxy(t)
+	out, err = publishTag(tag, "-no-proxy=false", "-proxy", proxy)
+	if err != nil || !strings.Contains(out, "Proxy:   seeded "+proxy) {
+		t.Fatalf("expected proxy seeding for the tagged module and version: %v\n%s", err, out)
+	}
+}
+
+// taggedTestProxy provides only the tagged module version, not the checkout's module.
+func taggedTestProxy(t *testing.T) string {
+	t.Helper()
+	const modulePath = "example.com/acme/tool/tools"
+	const version = "v1.2.3"
+	const mod = "module " + modulePath + "\n\ngo 1.25\n"
+	proxy := t.TempDir()
+	dir := filepath.Join(proxy, modulePath, "@v")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for ext, data := range map[string]string{".mod": mod, ".info": `{"Version":"v1.2.3","Time":"2026-01-01T00:00:00Z"}`} {
+		if err := os.WriteFile(filepath.Join(dir, version+ext), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	file, err := os.Create(filepath.Join(dir, version+".zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	archive := zip.NewWriter(file)
+	entry, err := archive.Create(modulePath + "@" + version + "/go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := entry.Write([]byte(mod)); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.ToSlash(proxy)
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	return (&url.URL{Scheme: "file", Path: path}).String()
 }
 
 func TestCLIPublishPrePublishFailurePreventsPush(t *testing.T) {

@@ -318,7 +318,7 @@ Preview the release without changing remote state:
 goversion publish -dry
 ```
 
-Publishing requires a clean worktree, a current branch, and the version's canonical local tag at `HEAD`.
+By default, publishing requires a clean worktree, a current branch, and the version's canonical local tag at `HEAD`.
 The module must be inside the Git repository, and its `go.mod` path must match the version in `version.go`.
 A remote tag pointing to a different commit is rejected.
 
@@ -331,11 +331,26 @@ Once validated, `goversion`:
 5. Optionally updates the moving `vN` branch when `-major-branch` is enabled.
 6. Optionally runs `-post-publish <cmd>` after publishing completes.
 
+#### Publish an existing tag after `HEAD` advances
+
+```bash
+goversion publish -tag v1.2.3 -no-proxy -dry
+goversion publish -tag v1.2.3 -no-proxy
+```
+
+Pass the exact local tag name, including the module directory prefix for nested modules (for example, `tools/v1.2.3`).
+Goversion reads `go.mod` and the configured version file from the tagged commit, publishes only that tag, and uses its module and version for proxy seeding unless `-no-proxy` is set.
+The dry run reports the tagged commit and skips the branch push.
+This mode does not move the tag, change the checkout, or require a clean worktree.
+Hooks and release assets still use the configured working directory, so build assets from the release commit if they need to match it.
+`-tag` cannot be combined with `-major-branch`.
+
 #### Customize publishing
 
 | Option | Purpose |
 | --- | --- |
 | `-config path` | Load defaults from a JSON config file; pass `-config=""` to skip auto-discovery. |
+| `-tag v1.2.3` | Publish an exact local tag without pushing the checkout branch. |
 | `-remote upstream` | Push to a different Git remote. |
 | `-proxy https://proxy.golang.org` | Select the Go module proxy. |
 | `-no-release` | Skip the GitHub Release and release asset uploads. |
@@ -366,8 +381,8 @@ Both hooks execute in the working directory through the platform shell (`sh -c` 
 
 - `GOVERSION_VERSION`: Semantic version without a leading `v` prefix (for example `1.2.3`).
 - `GOVERSION_TAG`: Canonical Git release tag (for example `v1.2.3` or `tools/widget/v1.2.3`).
-- `GOVERSION_COMMIT`: Full `HEAD` commit hash.
-- `GOVERSION_BRANCH`: Current Git branch name.
+- `GOVERSION_COMMIT`: Full release commit hash.
+- `GOVERSION_BRANCH`: Branch selected for publication, empty with `-tag`.
 - `GOVERSION_MODULE_PATH`: Module path from `go.mod`.
 - `GOVERSION_DRY_RUN`: `"false"` during publish execution.
 

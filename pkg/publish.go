@@ -3,6 +3,7 @@ package goversion
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -45,6 +46,8 @@ const (
 
 // PublishOptions configures a Go module publish operation.
 type PublishOptions struct {
+	// Tag selects an exact local release tag and skips publication of the checkout branch.
+	Tag string
 	// WorkDir is the directory from which to locate go.mod and run commands.
 	// It defaults to the current directory.
 	WorkDir string
@@ -93,9 +96,11 @@ type PublishMeta struct {
 	Version string
 	// Tag is the local and remote Git tag for Version.
 	Tag string
-	// HeadCommit is the commit identified by Tag.
+	// HeadCommit is the checkout's HEAD commit at preflight.
 	HeadCommit string
-	// Branch is the current local branch published to Remote.
+	// ReleaseCommit is the commit identified by the release tag.
+	ReleaseCommit string
+	// Branch is the current local branch to publish, or empty for tag-only publishing.
 	Branch string
 	// Remote is the Git remote used for publication.
 	Remote string
@@ -218,11 +223,12 @@ func (execPublishCommandRunner) Sleep(ctx context.Context, duration time.Duratio
 
 // Publish publishes an existing version commit and tag as a Go module release.
 //
-// Publish validates the selected module, clean worktree, current branch,
-// local version tag at HEAD, and remote refs before running any hooks or changing
-// remote state. With DryRun enabled, Publish acts as a fail-early preflight check
-// that returns a non-zero error on any local or remote precondition failure without
-// executing hooks or mutating remote state.
+// By default, Publish validates the selected module, clean worktree, current
+// branch, local version tag at HEAD, and remote refs before any hooks or remote
+// changes. With Tag set, it reads module and version metadata from the selected
+// tag and skips the current branch push. Tag and MajorBranch are incompatible.
+// With DryRun enabled, Publish validates preconditions without executing hooks
+// or mutating remote state.
 //
 // When publishing, Publish optionally runs PrePublish, pushes only incomplete
 // Git refs, creates or reuses a GitHub Release through gh, optionally uploads
@@ -292,7 +298,22 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	}
 	meta.Remote = remote
 
-	modPath, modulePath, err := findAndParseGoMod(workDir)
+	if options.Tag != "" && options.MajorBranch {
+		return meta, errors.New("tagged publishing cannot be combined with major branch publishing")
+	}
+
+	readFile := os.ReadFile
+	var gitRoot string
+	var gitState publishGitState
+	if options.Tag != "" {
+		meta.Tag = options.Tag
+		gitRoot, gitState, err = resolveTaggedPublish(ctx, workDir, &meta, runner)
+		if err != nil {
+			return meta, err
+		}
+		readFile = taggedPublishReader(ctx, gitRoot, meta.ReleaseCommit, runner)
+	}
+	modPath, modulePath, err := findPublishGoMod(workDir, gitRoot, readFile)
 	if err != nil {
 		return meta, err
 	}
@@ -305,7 +326,15 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if !filepath.IsAbs(versionFile) {
 		versionFile = filepath.Join(workDir, versionFile)
 	}
-	version, err := readPublishVersion(versionFile)
+	var source any
+	if options.Tag != "" {
+		data, err := readFile(versionFile)
+		if err != nil {
+			return meta, fmt.Errorf("read version file %q at tag %s: %w", versionFile, meta.Tag, err)
+		}
+		source = data
+	}
+	version, err := parsePublishVersion(versionFile, source)
 	if err != nil {
 		return meta, err
 	}
@@ -322,7 +351,18 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	meta.MajorBranch = semver.Major(version)
 
 	publishProgress(options.Progress, "Inspecting local and remote Git state")
-	gitState, err := inspectPublishGit(ctx, workDir, modPath, &meta, runner)
+	if options.Tag == "" {
+		gitState, err = inspectPublishGit(ctx, workDir, modPath, &meta, runner)
+	} else {
+		var expectedTag string
+		expectedTag, err = moduleVersionTag(gitRoot, filepath.Dir(modPath), version)
+		if err == nil && expectedTag != meta.Tag {
+			err = fmt.Errorf("tag %s does not match release metadata at %s (expected %s)", meta.Tag, meta.ReleaseCommit, expectedTag)
+		}
+		if err == nil {
+			err = inspectPublishRemote(ctx, workDir, &meta, &gitState, runner)
+		}
+	}
 	if err != nil {
 		return meta, err
 	}
@@ -413,7 +453,11 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	} else {
 		publishProgress(options.Progress, "Seeding Go module proxy")
 	}
-	if err := seedPublishProxy(ctx, filepath.Dir(modPath), proxy, &meta, runner, options.Progress, options.NoProxy); err != nil {
+	proxyWorkDir := filepath.Dir(modPath)
+	if options.Tag != "" {
+		proxyWorkDir = "" // Do not let the current checkout's go.mod influence the download.
+	}
+	if err := seedPublishProxy(ctx, proxyWorkDir, proxy, &meta, runner, options.Progress, options.NoProxy); err != nil {
 		return meta, err
 	}
 	if options.MajorBranch {
@@ -448,12 +492,12 @@ func moduleVersionTag(gitRoot, moduleDir, version string) (string, error) {
 	return ModuleVersionTag(gitRoot, moduleDir, version)
 }
 
-// findAndParseGoMod finds the nearest go.mod and validates its module path.
-func findAndParseGoMod(start string) (string, string, error) {
+// findPublishGoMod finds the nearest go.mod and validates its module path, without searching above root when set.
+func findPublishGoMod(start, root string, readFile func(string) ([]byte, error)) (string, string, error) {
 	dir := start
 	for {
 		path := filepath.Join(dir, "go.mod")
-		data, err := os.ReadFile(path)
+		data, err := readFile(path)
 		if err == nil {
 			file, err := modfile.Parse(path, data, nil)
 			if err != nil {
@@ -471,16 +515,16 @@ func findAndParseGoMod(start string) (string, string, error) {
 			return "", "", fmt.Errorf("read %q: %w", path, err)
 		}
 		parent := filepath.Dir(dir)
-		if parent == dir {
+		if parent == dir || dir == root {
 			return "", "", fmt.Errorf("no go.mod found from %q or its parent directories", start)
 		}
 		dir = parent
 	}
 }
 
-// readPublishVersion extracts the string-literal Version declaration from Go source.
-func readPublishVersion(path string) (string, error) {
-	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+// parsePublishVersion extracts the string-literal Version declaration from Go source.
+func parsePublishVersion(path string, source any) (string, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), path, source, 0)
 	if err != nil {
 		return "", fmt.Errorf("parse version file %q: %w", path, err)
 	}
