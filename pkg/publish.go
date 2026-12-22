@@ -307,63 +307,41 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	var gitState publishGitState
 	if options.Tag != "" {
 		meta.Tag = options.Tag
-		gitRoot, gitState, err = resolveTaggedPublish(ctx, workDir, &meta, runner)
+		snapshot, err := resolvePublishTag(ctx, workDir, options.Tag, runner)
 		if err != nil {
 			return meta, err
 		}
-		readFile = taggedPublishReader(ctx, gitRoot, meta.ReleaseCommit, runner)
+		gitRoot = snapshot.root
+		meta.HeadCommit = snapshot.headCommit
+		meta.ReleaseCommit = snapshot.commit
+		gitState.localTagObject = snapshot.tagObject
+		readFile = taggedPublishReader(ctx, snapshot.root, snapshot.commit, runner)
 	}
-	modPath, modulePath, err := findPublishGoMod(workDir, gitRoot, readFile)
+	moduleDir, modulePath, version, err := readPublishModule(workDir, gitRoot, options.VersionFile, readFile)
 	if err != nil {
+		if options.Tag != "" {
+			err = fmt.Errorf("read release metadata at tag %s: %w", meta.Tag, err)
+		}
 		return meta, err
 	}
 	meta.ModulePath = modulePath
-
-	versionFile := options.VersionFile
-	if versionFile == "" {
-		versionFile = "./version.go"
-	}
-	if !filepath.IsAbs(versionFile) {
-		versionFile = filepath.Join(workDir, versionFile)
-	}
-	var source any
-	if options.Tag != "" {
-		data, err := readFile(versionFile)
-		if err != nil {
-			return meta, fmt.Errorf("read version file %q at tag %s: %w", versionFile, meta.Tag, err)
-		}
-		source = data
-	}
-	version, err := parsePublishVersion(versionFile, source)
-	if err != nil {
-		return meta, err
-	}
-	if !strings.HasPrefix(version, "v") {
-		version = "v" + version
-	}
-	if !semver.IsValid(version) {
-		return meta, fmt.Errorf("version %q from %q is not valid semantic versioning", version, versionFile)
-	}
-	if err := validateModuleMajor(modulePath, version); err != nil {
-		return meta, err
-	}
 	meta.Version = version
 	meta.MajorBranch = semver.Major(version)
 
 	publishProgress(options.Progress, "Inspecting local and remote Git state")
 	if options.Tag == "" {
-		gitState, err = inspectPublishGit(ctx, workDir, modPath, &meta, runner)
+		err = inspectPublishCheckout(ctx, workDir, moduleDir, &meta, runner)
 	} else {
 		var expectedTag string
-		expectedTag, err = moduleVersionTag(gitRoot, filepath.Dir(modPath), version)
+		expectedTag, err = moduleVersionTag(gitRoot, moduleDir, version)
 		if err == nil && expectedTag != meta.Tag {
 			err = fmt.Errorf("tag %s does not match release metadata at %s (expected %s)", meta.Tag, meta.ReleaseCommit, expectedTag)
 		}
-		if err == nil {
-			err = inspectPublishRemote(ctx, workDir, &meta, &gitState, runner)
-		}
 	}
 	if err != nil {
+		return meta, err
+	}
+	if err := inspectPublishRemote(ctx, workDir, &meta, &gitState, runner); err != nil {
 		return meta, err
 	}
 	if err := inspectPublishMajorBranch(ctx, workDir, &meta, &gitState, runner, options.MajorBranch); err != nil {
@@ -453,7 +431,7 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	} else {
 		publishProgress(options.Progress, "Seeding Go module proxy")
 	}
-	proxyWorkDir := filepath.Dir(modPath)
+	proxyWorkDir := moduleDir
 	if options.Tag != "" {
 		proxyWorkDir = "" // Do not let the current checkout's go.mod influence the download.
 	}
@@ -492,6 +470,38 @@ func moduleVersionTag(gitRoot, moduleDir, version string) (string, error) {
 	return ModuleVersionTag(gitRoot, moduleDir, version)
 }
 
+// readPublishModule reads and validates release metadata from a single file source.
+func readPublishModule(workDir, root, versionFile string, readFile func(string) ([]byte, error)) (moduleDir, modulePath, version string, err error) {
+	modPath, modulePath, err := findPublishGoMod(workDir, root, readFile)
+	if err != nil {
+		return "", "", "", err
+	}
+	if versionFile == "" {
+		versionFile = "version.go"
+	}
+	if !filepath.IsAbs(versionFile) {
+		versionFile = filepath.Join(workDir, versionFile)
+	}
+	source, err := readFile(versionFile)
+	if err != nil {
+		return "", "", "", fmt.Errorf("read version file %q: %w", versionFile, err)
+	}
+	version, err = parsePublishVersion(versionFile, source)
+	if err != nil {
+		return "", "", "", err
+	}
+	if !strings.HasPrefix(version, "v") {
+		version = "v" + version
+	}
+	if !semver.IsValid(version) {
+		return "", "", "", fmt.Errorf("version %q from %q is not valid semantic versioning", version, versionFile)
+	}
+	if err := validateModuleMajor(modulePath, version); err != nil {
+		return "", "", "", err
+	}
+	return filepath.Dir(modPath), modulePath, version, nil
+}
+
 // findPublishGoMod finds the nearest go.mod and validates its module path, without searching above root when set.
 func findPublishGoMod(start, root string, readFile func(string) ([]byte, error)) (string, string, error) {
 	dir := start
@@ -523,7 +533,7 @@ func findPublishGoMod(start, root string, readFile func(string) ([]byte, error))
 }
 
 // parsePublishVersion extracts the string-literal Version declaration from Go source.
-func parsePublishVersion(path string, source any) (string, error) {
+func parsePublishVersion(path string, source []byte) (string, error) {
 	file, err := parser.ParseFile(token.NewFileSet(), path, source, 0)
 	if err != nil {
 		return "", fmt.Errorf("parse version file %q: %w", path, err)

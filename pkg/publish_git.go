@@ -14,12 +14,19 @@ type publishGitState struct {
 	remoteBranchCommit string
 	remoteTagCommit    string
 	remoteMajorCommit  string
-	localTagObject     string // Non-empty for tag-only publication.
+	localTagObject     string // Optional pinned source for the tag refspec.
 }
 
-// resolveTaggedPublish pins the requested tag object and its release commit before reading metadata.
-func resolveTaggedPublish(ctx context.Context, workDir string, meta *PublishMeta, runner publishCommandRunner) (string, publishGitState, error) {
-	var state publishGitState
+type publishTagSnapshot struct {
+	root       string
+	headCommit string
+	commit     string
+	tagObject  string
+}
+
+// resolvePublishTag pins the requested tag object and its release commit before reading metadata.
+func resolvePublishTag(ctx context.Context, workDir, tag string, runner publishCommandRunner) (publishTagSnapshot, error) {
+	var snapshot publishTagSnapshot
 	run := func(action string, args ...string) (string, error) {
 		out, err := runner.RunCaptured(ctx, workDir, nil, "git", args...)
 		if err != nil {
@@ -27,24 +34,25 @@ func resolveTaggedPublish(ctx context.Context, workDir string, meta *PublishMeta
 		}
 		return strings.TrimSpace(string(out)), nil
 	}
-	ref := "refs/tags/" + meta.Tag
+	ref := "refs/tags/" + tag
 	if _, err := run("validate local tag name", "check-ref-format", ref); err != nil {
-		return "", state, err
+		return snapshot, err
 	}
-	root, err := run("find git repository root", "rev-parse", "--show-toplevel")
+	var err error
+	snapshot.root, err = run("find git repository root", "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", state, err
+		return snapshot, err
 	}
-	meta.HeadCommit, err = run("resolve HEAD", "rev-parse", "--verify", "HEAD")
+	snapshot.headCommit, err = run("resolve HEAD", "rev-parse", "--verify", "HEAD")
 	if err != nil {
-		return "", state, err
+		return snapshot, err
 	}
-	state.localTagObject, err = run("resolve local tag "+meta.Tag, "show-ref", "--verify", "--hash", ref)
+	snapshot.tagObject, err = run("resolve local tag "+tag, "show-ref", "--verify", "--hash", ref)
 	if err != nil {
-		return "", state, err
+		return snapshot, err
 	}
-	meta.ReleaseCommit, err = run("resolve release commit for "+meta.Tag, "rev-parse", "--verify", state.localTagObject+"^{commit}")
-	return root, state, err
+	snapshot.commit, err = run("resolve release commit for "+tag, "rev-parse", "--verify", snapshot.tagObject+"^{commit}")
+	return snapshot, err
 }
 
 // taggedPublishReader reads regular files by repository-relative path from a pinned commit.
@@ -77,52 +85,49 @@ func taggedPublishReader(ctx context.Context, root, commit string, runner publis
 	}
 }
 
-// inspectPublishGit validates local Git state and records the corresponding remote refs.
-func inspectPublishGit(ctx context.Context, workDir, modPath string, meta *PublishMeta, runner publishCommandRunner) (publishGitState, error) {
-	var state publishGitState
-
+// inspectPublishCheckout validates local Git state for the default branch-and-tag workflow.
+func inspectPublishCheckout(ctx context.Context, workDir, moduleDir string, meta *PublishMeta, runner publishCommandRunner) error {
 	if output, err := runner.Run(ctx, workDir, nil, "git", "status", "--porcelain"); err != nil {
-		return state, publishCommandError("inspect git worktree", output, err, "git", "status", "--porcelain")
+		return publishCommandError("inspect git worktree", output, err, "git", "status", "--porcelain")
 	} else if strings.TrimSpace(string(output)) != "" {
-		return state, fmt.Errorf("git worktree is not clean; commit or stash changes before publishing:\n%s", strings.TrimSpace(string(output)))
+		return fmt.Errorf("git worktree is not clean; commit or stash changes before publishing:\n%s", strings.TrimSpace(string(output)))
 	}
 
 	rootOutput, err := runner.Run(ctx, workDir, nil, "git", "rev-parse", "--show-toplevel")
 	if err != nil {
-		return state, publishCommandError("find git repository root", rootOutput, err, "git", "rev-parse", "--show-toplevel")
+		return publishCommandError("find git repository root", rootOutput, err, "git", "rev-parse", "--show-toplevel")
 	}
-	meta.Tag, err = moduleVersionTag(strings.TrimSpace(string(rootOutput)), filepath.Dir(modPath), meta.Version)
+	meta.Tag, err = moduleVersionTag(strings.TrimSpace(string(rootOutput)), moduleDir, meta.Version)
 	if err != nil {
-		return state, err
+		return err
 	}
 
 	branchOutput, err := runner.Run(ctx, workDir, nil, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
-		return state, publishCommandError("determine current branch (detached HEAD is not publishable)", branchOutput, err, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
+		return publishCommandError("determine current branch (detached HEAD is not publishable)", branchOutput, err, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	}
 	meta.Branch = strings.TrimSpace(string(branchOutput))
 	if meta.Branch == "" {
-		return state, errors.New("current git branch is empty")
+		return errors.New("current git branch is empty")
 	}
 
 	headOutput, err := runner.Run(ctx, workDir, nil, "git", "rev-parse", "--verify", "HEAD")
 	if err != nil {
-		return state, publishCommandError("resolve HEAD", headOutput, err, "git", "rev-parse", "--verify", "HEAD")
+		return publishCommandError("resolve HEAD", headOutput, err, "git", "rev-parse", "--verify", "HEAD")
 	}
 	meta.HeadCommit = strings.TrimSpace(string(headOutput))
 
 	localTagRef := "refs/tags/" + meta.Tag + "^{commit}"
 	localTagOutput, err := runner.Run(ctx, workDir, nil, "git", "rev-parse", "--verify", localTagRef)
 	if err != nil {
-		return state, publishCommandError("resolve local tag "+meta.Tag, localTagOutput, err, "git", "rev-parse", "--verify", localTagRef)
+		return publishCommandError("resolve local tag "+meta.Tag, localTagOutput, err, "git", "rev-parse", "--verify", localTagRef)
 	}
 	if localTagCommit := strings.TrimSpace(string(localTagOutput)); localTagCommit != meta.HeadCommit {
-		return state, fmt.Errorf("local tag %s resolves to %s, not HEAD %s; use publish -tag %s to publish that revision without pushing the branch", meta.Tag, localTagCommit, meta.HeadCommit, meta.Tag)
+		return fmt.Errorf("local tag %s resolves to %s, not HEAD %s; select the tag explicitly to publish it without pushing the branch", meta.Tag, localTagCommit, meta.HeadCommit)
 	}
 
 	meta.ReleaseCommit = meta.HeadCommit
-	err = inspectPublishRemote(ctx, workDir, meta, &state, runner)
-	return state, err
+	return nil
 }
 
 // inspectPublishRemote records the remote refs involved in this publication.
@@ -141,13 +146,13 @@ func inspectPublishRemote(ctx context.Context, workDir string, meta *PublishMeta
 		return err
 	}
 	if state.remoteTagCommit != "" && state.remoteTagCommit != meta.ReleaseCommit {
-		if state.localTagObject == "" {
+		if meta.Branch != "" {
 			return fmt.Errorf("remote tag %s on %s resolves to %s, not HEAD %s", meta.Tag, meta.Remote, state.remoteTagCommit, meta.HeadCommit)
 		}
 		return fmt.Errorf("remote tag %s on %s resolves to %s, not release commit %s", meta.Tag, meta.Remote, state.remoteTagCommit, meta.ReleaseCommit)
 	}
 	meta.TagStatus = statusForRemoteCommit(state.remoteTagCommit, meta.ReleaseCommit)
-	if state.localTagObject != "" {
+	if meta.Branch == "" {
 		meta.BranchStatus = PublishStepSkipped
 		return nil
 	}
@@ -230,7 +235,7 @@ func validatePublishGitRefs(ctx context.Context, workDir string, meta *PublishMe
 	if len(refspecs) == 0 {
 		return nil
 	}
-	args := publishPushArgs(meta, state, true, refspecs)
+	args := publishPushArgs(meta, true, refspecs)
 	output, err := runner.Run(ctx, workDir, nil, "git", args...)
 	if err != nil {
 		return publishCommandError("validate Git ref publication", output, err, "git", args...)
@@ -242,12 +247,12 @@ func validatePublishGitRefs(ctx context.Context, workDir string, meta *PublishMe
 func publishGitRefs(ctx context.Context, workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner) error {
 	refspecs := publishGitRefspecs(meta, state)
 	if len(refspecs) != 0 {
-		pushArgs := publishPushArgs(meta, state, false, refspecs)
+		pushArgs := publishPushArgs(meta, false, refspecs)
 		pushOutput, err := runner.Run(ctx, workDir, nil, "git", pushArgs...)
 		if err != nil {
 			return publishCommandError("atomically publish Git refs", pushOutput, err, "git", pushArgs...)
 		}
-		if state.localTagObject == "" && state.remoteBranchCommit != meta.HeadCommit {
+		if meta.Branch != "" && state.remoteBranchCommit != meta.HeadCommit {
 			meta.BranchStatus = PublishStepCompleted
 		}
 		if state.remoteTagCommit == "" {
@@ -262,7 +267,7 @@ func publishGitRefs(ctx context.Context, workDir string, meta *PublishMeta, stat
 	if remoteTagCommit != meta.ReleaseCommit {
 		return fmt.Errorf("remote tag %s on %s resolves to %q after push, expected release commit %s", meta.Tag, meta.Remote, remoteTagCommit, meta.ReleaseCommit)
 	}
-	if state.localTagObject != "" {
+	if meta.Branch == "" {
 		return nil
 	}
 	remoteBranchCommit, err := inspectRemoteBranch(ctx, workDir, meta.Remote, meta.Branch, runner)
@@ -276,13 +281,13 @@ func publishGitRefs(ctx context.Context, workDir string, meta *PublishMeta, stat
 }
 
 // publishPushArgs prevents Git configuration from adding unrelated refs or submodule pushes in tag-only mode.
-func publishPushArgs(meta *PublishMeta, state publishGitState, dryRun bool, refspecs []string) []string {
+func publishPushArgs(meta *PublishMeta, dryRun bool, refspecs []string) []string {
 	args := []string{"push"}
 	if dryRun {
 		args = append(args, "--dry-run")
 	}
 	args = append(args, "--atomic")
-	if state.localTagObject != "" {
+	if meta.Branch == "" {
 		args = append(args, "--no-follow-tags", "--recurse-submodules=no")
 	}
 	return append(append(args, meta.Remote), refspecs...)
@@ -291,7 +296,7 @@ func publishPushArgs(meta *PublishMeta, state publishGitState, dryRun bool, refs
 // publishGitRefspecs builds refspecs only for branch and tag state not already published.
 func publishGitRefspecs(meta *PublishMeta, state publishGitState) []string {
 	var refspecs []string
-	if state.localTagObject == "" && state.remoteBranchCommit != meta.HeadCommit {
+	if meta.Branch != "" && state.remoteBranchCommit != meta.HeadCommit {
 		refspecs = append(refspecs, "HEAD:refs/heads/"+meta.Branch)
 	}
 	if state.remoteTagCommit == "" {
