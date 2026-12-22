@@ -97,9 +97,10 @@ func TestPublishUploadsReleaseAssets(t *testing.T) {
 		remoteTagCommand(tag, head),
 		remoteBranchCommand(head),
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
-		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
-		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool"}, out: releaseURL + "\n"},
+		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
+		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool", "--draft"}, out: releaseURL + "\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", "github.com/acme/tool", "--clobber", "--", filepath.Join("dist", "SHA256SUMS.txt"), filepath.Join("dist", "tool_1.2.3.tar.gz")}},
+		publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", "github.com/acme/tool", "--draft=false", "--verify-tag"}, out: releaseURL + "\n"},
 	)
 
 	meta, err := publish(context.Background(), PublishOptions{
@@ -171,7 +172,7 @@ func TestPublishReleaseAssetsSkippedUnderNoReleaseAndDryRunPreview(t *testing.T)
 	runner.commands = append(runner.commands,
 		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
-		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
+		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
 	)
 	meta, err = publish(context.Background(), PublishOptions{
 		WorkDir:          dir,
@@ -202,7 +203,7 @@ func TestPublishUploadsReleaseAssetsOnReusedRelease(t *testing.T) {
 		remoteTagCommand(tag, head),
 		remoteBranchCommand(head),
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
-		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: releaseURL + "\n"},
+		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url,isDraft,isImmutable,assets"}, out: `{"url":"` + releaseURL + `"}`},
 		publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", "github.com/acme/tool", "--clobber", "--", filepath.Join("dist", "app.tar.gz")}},
 	)
 
@@ -257,9 +258,10 @@ func TestPublishPrePublishGeneratesReleaseAssets(t *testing.T) {
 		remoteTagCommand(tag, head),
 		remoteBranchCommand(head),
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
-		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
-		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool"}, out: releaseURL + "\n"},
+		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
+		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool", "--draft"}, out: releaseURL + "\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", "github.com/acme/tool", "--clobber", "--", filepath.Join("dist", "generated.tar.gz")}},
+		publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", "github.com/acme/tool", "--draft=false", "--verify-tag"}, out: releaseURL + "\n"},
 	)
 	runner := &prePublishAssetRunner{
 		publishTestRunner: base,

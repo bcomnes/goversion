@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -133,7 +135,7 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 			name:   "dry run plans missing release",
 			dryRun: true,
 			commands: append(baseCommands(),
-				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
+				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
 			),
 			wantStatus: PublishStepPlanned,
 		},
@@ -141,7 +143,7 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 			name:   "dry run reuses existing release",
 			dryRun: true,
 			commands: append(baseCommands(),
-				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url"}, out: releaseURL + "\n"},
+				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: `{"url":"` + releaseURL + `"}`},
 			),
 			wantStatus: PublishStepReused,
 			wantURL:    releaseURL,
@@ -149,8 +151,9 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 		{
 			name: "creates release",
 			commands: append(baseCommands(),
-				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
-				publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", repo}, out: releaseURL + "\n"},
+				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
+				publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", repo, "--draft"}, out: releaseURL + "\n"},
+				publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag"}, out: releaseURL + "\n"},
 			),
 			wantStatus: PublishStepCompleted,
 			wantURL:    releaseURL,
@@ -158,7 +161,7 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 		{
 			name: "release lookup error",
 			commands: append(baseCommands(),
-				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url"}, out: "connection reset\n", err: errors.New("exit 1")},
+				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: "connection reset\n", err: errors.New("exit 1")},
 			),
 			wantStatus: PublishStepPending,
 			wantErr:    "inspect GitHub release",
@@ -166,8 +169,8 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 		{
 			name: "release creation error",
 			commands: append(baseCommands(),
-				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
-				publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", repo}, out: "permission denied\n", err: errors.New("exit 1")},
+				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
+				publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", repo, "--draft"}, out: "permission denied\n", err: errors.New("exit 1")},
 			),
 			wantStatus: PublishStepPending,
 			wantErr:    "create GitHub release",
@@ -196,13 +199,13 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 
 func TestPublishGitHubReleaseCreateRaceReusesRelease(t *testing.T) {
 	const releaseURL = "https://github.com/acme/tool/releases/tag/v1.2.3"
-	viewArgs := []string{"release", "view", "v1.2.3", "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}
+	viewArgs := []string{"release", "view", "v1.2.3", "--repo", "github.com/acme/tool", "--json", "url,isDraft,isImmutable,assets"}
 	runner := &publishTestRunner{t: t, commands: []publishTestCommand{
 		{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		{name: "gh", args: []string{"repo", "view", "git@github.com:acme/tool.git", "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
 		{name: "gh", args: viewArgs, out: "release not found\n", err: errors.New("not found")},
-		{name: "gh", args: []string{"release", "create", "v1.2.3", "--verify-tag", "--generate-notes", "--title", "v1.2.3", "--repo", "github.com/acme/tool"}, out: "release already exists\n", err: errors.New("exit 1")},
-		{name: "gh", args: viewArgs, out: releaseURL + "\n"},
+		{name: "gh", args: []string{"release", "create", "v1.2.3", "--verify-tag", "--generate-notes", "--title", "v1.2.3", "--repo", "github.com/acme/tool", "--draft"}, out: "release already exists\n", err: errors.New("exit 1")},
+		{name: "gh", args: viewArgs, out: `{"url":"` + releaseURL + `"}`},
 	}}
 	meta := PublishMeta{Tag: "v1.2.3", Version: "v1.2.3", ReleaseStatus: PublishStepPending}
 
@@ -212,5 +215,61 @@ func TestPublishGitHubReleaseCreateRaceReusesRelease(t *testing.T) {
 	runner.done()
 	if meta.ReleaseStatus != PublishStepReused || meta.ReleaseURL != releaseURL {
 		t.Fatalf("unexpected release metadata: %+v", meta)
+	}
+}
+
+func TestResumeGitHubDraft(t *testing.T) {
+	const tag = "v1.2.3"
+	const repo = "github.com/acme/tool"
+	const releaseURL = "https://github.com/acme/tool/releases/tag/" + tag
+	for _, fail := range []bool{true, false} {
+		commands := []publishTestCommand{{name: "gh", args: []string{"release", "upload", tag, "--repo", repo, "--clobber", "--", "app.tar.gz"}}}
+		if fail {
+			commands[0].err = errors.New("upload failed")
+		} else {
+			commands = append(commands, publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag"}, out: releaseURL})
+		}
+		runner := &publishTestRunner{t: t, commands: commands}
+		meta := PublishMeta{Tag: tag, ReleaseStatus: PublishStepPending}
+		opts := githubReleaseOptions{assetsConfigured: true, resolvedAssets: []string{"app.tar.gz"}}
+		err := reuseGitHubRelease(context.Background(), t.TempDir(), repo, &meta, runner, opts, []byte(`{"url":"`+releaseURL+`","isDraft":true}`))
+		runner.done()
+		if fail {
+			if err == nil || !strings.Contains(err.Error(), "upload GitHub release assets") || meta.ReleaseStatus != PublishStepPending {
+				t.Fatalf("failed upload must not publish: meta=%+v err=%v", meta, err)
+			}
+		} else if err != nil || meta.ReleaseStatus != PublishStepReused || meta.ReleaseAssetsStatus != PublishStepCompleted {
+			t.Fatalf("draft retry did not publish: meta=%+v err=%v", meta, err)
+		}
+	}
+}
+
+func TestReuseImmutableGitHubRelease(t *testing.T) {
+	const releaseURL = "https://github.com/acme/tool/releases/tag/v1.2.3"
+	for _, test := range []struct {
+		name, assets, wantError string
+	}{
+		{"matching", `[{"name":"app.tar.gz","digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad","state":"uploaded"}]`, ""},
+		{"different", `[{"name":"app.tar.gz","digest":"sha256:other","state":"uploaded"}]`, "does not match"},
+		{"missing", `[]`, "missing"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "app.tar.gz"), []byte("abc"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runner := &publishTestRunner{t: t}
+			meta := PublishMeta{Tag: "v1.2.3"}
+			opts := githubReleaseOptions{assetsConfigured: true, resolvedAssets: []string{"app.tar.gz"}}
+			err := reuseGitHubRelease(context.Background(), dir, "github.com/acme/tool", &meta, runner, opts, []byte(`{"isImmutable":true,"url":"`+releaseURL+`","assets":`+test.assets+`}`))
+			runner.done()
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("expected %q, got %v", test.wantError, err)
+				}
+			} else if err != nil || meta.ReleaseStatus != PublishStepReused || meta.ReleaseAssetsStatus != PublishStepCompleted {
+				t.Fatalf("matching immutable release was not reused: meta=%+v err=%v", meta, err)
+			}
+		})
 	}
 }

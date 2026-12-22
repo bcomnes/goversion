@@ -35,8 +35,9 @@ func TestPublishHooksLifecycleAndEnv(t *testing.T) {
 		remoteBranchCommand(head),
 		publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
-		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
-		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool"}, out: "https://github.com/acme/tool/releases/tag/" + tag + "\n"},
+		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url,isDraft,isImmutable,assets"}, out: "release not found\n", err: errors.New("not found")},
+		publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", "github.com/acme/tool", "--draft"}, out: "https://github.com/acme/tool/releases/tag/" + tag + "\n"},
+		publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", "github.com/acme/tool", "--draft=false", "--verify-tag"}, out: "https://github.com/acme/tool/releases/tag/" + tag + "\n"},
 		publishTestCommand{name: "go", args: []string{"mod", "download", "-json", "example.com/acme/tool/v2@" + tag}, env: []string{"GOWORK=off", "GOSUMDB=off", "GOPROXY=https://proxy.golang.org"}, out: "{\"Path\":\"example.com/acme/tool/v2\",\"Version\":\"" + tag + "\"}\n"},
 		publishTestCommand{name: shell, args: []string{shellFlag, "./scripts/notify.sh"}, env: wantEnv},
 	)

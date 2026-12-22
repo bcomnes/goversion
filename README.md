@@ -92,12 +92,11 @@ flowchart TD
     J -- No --> K[Warn and skip GitHub Release and assets]
     J -- Yes --> L{Release already exists?}
     L -- Yes --> M[Reuse existing release]
-    L -- No --> N[Create release with generated notes]
-    M --> AS{Release assets configured?}
+    L -- No --> N[Create draft with generated notes]
+    M --> AS[Upload configured assets or verify immutable assets]
     N --> AS
-    AS -- Yes --> ASU["Upload assets with gh --clobber"]
-    AS -- No --> O{Go proxy enabled?}
-    ASU --> O
+    AS --> PUB[Publish if still a draft]
+    PUB --> O{Go proxy enabled?}
     I --> O
     K --> O
     O -- No --> MAJ{Major branch enabled?}
@@ -326,7 +325,7 @@ Once validated, `goversion`:
 
 1. Optionally runs `-pre-publish <cmd>` before mutating remote state and validates any configured release assets.
 2. Atomically pushes branch and version-tag refs that are not already published.
-3. Creates or reuses a GitHub Release with generated notes through `gh` and optionally uploads release assets with `--clobber`.
+3. Creates or resumes a GitHub Release draft, uploads configured assets, and publishes the draft only after the uploads succeed.
 4. Downloads and verifies the module through the Go proxy.
 5. Optionally updates the moving `vN` branch when `-major-branch` is enabled.
 6. Optionally runs `-post-publish <cmd>` after publishing completes.
@@ -446,7 +445,9 @@ Tags belonging to other modules are ignored; each invocation versions or publish
 #### Retry a failed publish
 
 Run `goversion publish` again after fixing the failure.
-It rechecks Git and GitHub state, skips refs already pointing to the expected commit, and reuses an existing GitHub Release (re-uploading configured assets with `--clobber`).
+It rechecks Git and GitHub state, skips refs already pointing to the expected commit, and resumes a draft if an upload failed.
+For a published mutable release it re-uploads configured assets with `--clobber`.
+For a published immutable release it verifies the configured files against the published asset digests without modifying the release.
 Each stage reports `planned`, `completed`, `reused`, or `skipped`, with command output streamed as it runs.
 
 Proxy seeding retries recognized transient HTTP and network failures up to three times with short backoff; permanent failures are not retried.

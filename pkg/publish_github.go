@@ -2,9 +2,14 @@ package goversion
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"golang.org/x/mod/semver"
@@ -108,14 +113,10 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 		repo = host + "/" + repo
 	}
 
-	viewArgs := []string{"release", "view", meta.Tag, "--repo", repo, "--json", "url", "--jq", ".url"}
+	viewArgs := []string{"release", "view", meta.Tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}
 	viewOutput, viewErr := runner.Run(ctx, workDir, nil, "gh", viewArgs...)
 	if viewErr == nil {
-		meta.ReleaseStatus = PublishStepReused
-		if err := recordReleaseURL(meta, viewOutput); err != nil {
-			return err
-		}
-		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
+		return reuseGitHubRelease(ctx, workDir, repo, meta, runner, opts, viewOutput)
 	}
 	if !githubReleaseNotFound(viewOutput) {
 		return publishCommandError("inspect GitHub release", viewOutput, viewErr, "gh", viewArgs...)
@@ -125,29 +126,110 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
 	}
 
-	createArgs := []string{"release", "create", meta.Tag, "--verify-tag", "--generate-notes", "--title", meta.Tag, "--repo", repo}
+	createArgs := []string{"release", "create", meta.Tag, "--verify-tag", "--generate-notes", "--title", meta.Tag, "--repo", repo, "--draft"}
 	if semver.Prerelease(meta.Version) != "" {
 		createArgs = append(createArgs, "--prerelease")
 	}
 	createOutput, err := runner.Run(ctx, workDir, nil, "gh", createArgs...)
 	if err == nil {
-		meta.ReleaseStatus = PublishStepCompleted
-		if err := recordReleaseURL(meta, createOutput); err != nil {
+		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
 			return err
 		}
-		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
+		meta.ReleaseStatus = PublishStepCompleted
+		return nil
 	}
 	if strings.Contains(strings.ToLower(string(createOutput)), "already exists") {
 		viewOutput, viewErr = runner.Run(ctx, workDir, nil, "gh", viewArgs...)
 		if viewErr == nil {
-			meta.ReleaseStatus = PublishStepReused
-			if err := recordReleaseURL(meta, viewOutput); err != nil {
-				return err
-			}
-			return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
+			return reuseGitHubRelease(ctx, workDir, repo, meta, runner, opts, viewOutput)
 		}
 	}
 	return publishCommandError("create GitHub release", createOutput, err, "gh", createArgs...)
+}
+
+type githubReleaseAsset struct {
+	Name, Digest, State string
+}
+
+// reuseGitHubRelease resumes drafts and handles already published releases without unlocking them.
+func reuseGitHubRelease(ctx context.Context, workDir, repo string, meta *PublishMeta, runner publishCommandRunner, opts githubReleaseOptions, output []byte) error {
+	var release struct {
+		URL                  string
+		IsDraft, IsImmutable bool
+		Assets               []githubReleaseAsset
+	}
+	if err := json.Unmarshal(output, &release); err != nil {
+		return fmt.Errorf("decode GitHub release: %w", err)
+	}
+	if err := recordReleaseURL(meta, []byte(release.URL)); err != nil {
+		return err
+	}
+	if !opts.dryRun && release.IsDraft {
+		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
+			return err
+		}
+	} else if !opts.dryRun && release.IsImmutable && opts.assetsConfigured {
+		if err := verifyImmutableReleaseAssets(ctx, workDir, release.Assets, opts.resolvedAssets); err != nil {
+			return fmt.Errorf("immutable GitHub release %s cannot be updated: %w", meta.Tag, err)
+		}
+		meta.ReleaseAssets = append([]string(nil), opts.resolvedAssets...)
+		meta.ReleaseAssetsStatus = PublishStepCompleted
+	} else if err := finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts); err != nil {
+		return err
+	}
+	meta.ReleaseStatus = PublishStepReused
+	return nil
+}
+
+// finishGitHubDraft publishes a draft only after its assets are uploaded.
+func finishGitHubDraft(ctx context.Context, workDir, repo string, meta *PublishMeta, runner publishCommandRunner, opts githubReleaseOptions) error {
+	if err := finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts); err != nil {
+		return err
+	}
+	publishProgress(opts.progress, "Publishing GitHub Release draft")
+	args := []string{"release", "edit", meta.Tag, "--repo", repo, "--draft=false", "--verify-tag"}
+	output, err := runner.Run(ctx, workDir, nil, "gh", args...)
+	if err != nil {
+		return publishCommandError("publish GitHub release draft", output, err, "gh", args...)
+	}
+	return recordReleaseURL(meta, output)
+}
+
+// verifyImmutableReleaseAssets checks that an immutable release already contains the requested files.
+func verifyImmutableReleaseAssets(ctx context.Context, workDir string, remote []githubReleaseAsset, local []string) error {
+	digests := make(map[string]string, len(remote))
+	for _, asset := range remote {
+		if asset.State == "uploaded" {
+			digests[asset.Name] = asset.Digest
+		}
+	}
+	for _, path := range local {
+		name := filepath.Base(path)
+		digest := digests[name]
+		if digest == "" {
+			return fmt.Errorf("asset %q is missing or has no published digest", name)
+		}
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(workDir, path)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		_, err = io.Copy(hash, file)
+		file.Close()
+		if err != nil {
+			return err
+		}
+		if digest != fmt.Sprintf("sha256:%x", hash.Sum(nil)) {
+			return fmt.Errorf("asset %q does not match the published digest", name)
+		}
+	}
+	return nil
 }
 
 // finalizeGitHubReleaseAssets plans or uploads configured assets for an active GitHub Release.
