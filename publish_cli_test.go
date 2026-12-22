@@ -139,22 +139,25 @@ func TestCLIPublishSkipsV0MajorBranch(t *testing.T) {
 		t.Skip("git is not available")
 	}
 	workDir, remoteDir := initPublishTestRepo(t, "example.com/acme/tool", "0.2.3")
-	args := []string{"-workdir", workDir, "-no-release", "-no-proxy", "-major-branch"}
+	args := []string{"publish", "-no-release", "-no-proxy", "-major-branch"}
 	for _, mode := range []string{"dry run", "publish"} {
 		t.Run(mode, func(t *testing.T) {
 			publishArgs := args
 			if mode == "dry run" {
 				publishArgs = append(publishArgs, "-dry")
 			}
-			var output, progress bytes.Buffer
-			if code := runPublishCommand(publishArgs, &output, &progress); code != 0 {
-				t.Fatalf("publish exited with %d:\n%s\n%s", code, output.String(), progress.String())
+			cmd := exec.Command(os.Args[0], publishArgs...)
+			cmd.Dir = workDir
+			cmd.Env = append(os.Environ(), "GO_HELPER_PROCESS=1")
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("publish failed: %v\n%s", err, output)
 			}
-			if !strings.Contains(progress.String(), "Notice: moving major branches start at v1 because v0 releases may break compatibility") {
-				t.Errorf("missing v0 notice:\n%s", progress.String())
+			if !strings.Contains(string(output), "Notice: moving major branches start at v1 because v0 releases may break compatibility") {
+				t.Errorf("missing v0 notice:\n%s", output)
 			}
-			if !strings.Contains(output.String(), "Major:   skipped") {
-				t.Errorf("expected major branch to be skipped:\n%s", output.String())
+			if !strings.Contains(string(output), "Major:   skipped") {
+				t.Errorf("expected major branch to be skipped:\n%s", output)
 			}
 			if local := runTestCmd(t, workDir, "git", "for-each-ref", "refs/heads/v0"); local != "" {
 				t.Errorf("unexpected local v0 ref: %s", local)
