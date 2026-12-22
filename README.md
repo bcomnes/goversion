@@ -370,7 +370,8 @@ goversion publish -tag v1.2.3 -finalize-release \
 ```
 
 Finalization requires an existing release and verifies each listed name is fully uploaded before publishing the draft and running the remaining publish steps.
-It does not run `pre-publish` or upload local files.
+It requires the tag to already exist on the remote.
+It does not push the source branch or tag, run `pre-publish`, or upload local files.
 Use the pinned `goversion` CLI directly for these stages in a `go-bump` workflow; don't invoke `go-bump` separately in each job, since it creates a new version commit and tag.
 As with standard publishing, explicit `-tag` cannot be combined with `-major-branch`.
 

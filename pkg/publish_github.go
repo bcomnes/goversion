@@ -187,11 +187,19 @@ func reuseGitHubRelease(ctx context.Context, workDir, repo string, meta *Publish
 				return fmt.Errorf("cannot finalize %s: expected asset %q is not uploaded", meta.Tag, name)
 			}
 		}
-		if opts.dryRun && release.IsDraft {
-			meta.ReleaseStatus = PublishStepPlanned
-			meta.ReleaseAssetsStatus = PublishStepSkipped
-			return nil
+		meta.ReleaseAssetsStatus = PublishStepSkipped
+		meta.ReleaseStatus = PublishStepReused
+		if release.IsDraft {
+			if opts.dryRun {
+				meta.ReleaseStatus = PublishStepPlanned
+				return nil
+			}
+			if err := publishGitHubDraft(ctx, workDir, repo, meta, runner, opts.progress); err != nil {
+				meta.ReleaseStatus = PublishStepPending
+				return err
+			}
 		}
+		return nil
 	}
 	if !opts.dryRun && release.IsDraft {
 		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
@@ -218,7 +226,12 @@ func finishGitHubDraft(ctx context.Context, workDir, repo string, meta *PublishM
 	if opts.stage {
 		return nil
 	}
-	publishProgress(opts.progress, "Publishing GitHub Release draft")
+	return publishGitHubDraft(ctx, workDir, repo, meta, runner, opts.progress)
+}
+
+// publishGitHubDraft changes only the GitHub release publication state.
+func publishGitHubDraft(ctx context.Context, workDir, repo string, meta *PublishMeta, runner publishCommandRunner, progress io.Writer) error {
+	publishProgress(progress, "Publishing GitHub Release draft")
 	args := []string{"release", "edit", meta.Tag, "--repo", repo, "--draft=false", "--verify-tag"}
 	output, err := runner.Run(ctx, workDir, nil, "gh", args...)
 	if err != nil {

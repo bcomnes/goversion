@@ -455,3 +455,35 @@ func remoteBranchCommand(commit string) publishTestCommand {
 	}
 	return publishTestCommand{name: "git", args: []string{"ls-remote", "--heads", "origin", "refs/heads/main"}, out: output}
 }
+
+func TestFinalizeReleaseDoesNotPublishSourceRefs(t *testing.T) {
+	const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const tag = "v1.2.3"
+	const remote = "git@github.com:acme/tool.git"
+	const repo = "github.com/acme/tool"
+	const releaseURL = "https://github.com/acme/tool/releases/tag/" + tag
+	for _, remoteTag := range []string{"", head} {
+		dir := writePublishFixture(t, "github.com/acme/tool", "1.2.3")
+		runner := preflightRunnerWithRefs(t, dir, head, tag, remote, remoteTag, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+		if remoteTag != "" {
+			runner.commands = append(runner.commands,
+				publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}},
+				publishTestCommand{name: "gh", args: []string{"repo", "view", remote, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool"},
+				publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: `{"url":"` + releaseURL + `","isDraft":true,"assets":[{"name":"tool.tar.gz","state":"uploaded"}]}`},
+				publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag"}, out: releaseURL},
+			)
+		}
+		meta, err := publish(context.Background(), PublishOptions{
+			WorkDir: dir, FinalizeRelease: true, ExpectedReleaseAssets: []string{"tool.tar.gz"},
+			NoProxy: true, PrePublish: "must not run", ReleaseAssets: []string{"missing.tar.gz"},
+		}, runner)
+		runner.done()
+		if remoteTag == "" {
+			if err == nil || !strings.Contains(err.Error(), "tag is not on remote") {
+				t.Fatalf("expected missing remote tag error, got %v", err)
+			}
+		} else if err != nil || meta.BranchStatus != PublishStepSkipped || meta.PrePublishStatus != PublishStepSkipped || meta.ReleaseAssetsStatus != PublishStepSkipped {
+			t.Fatalf("finalize should skip refs, build, and upload: meta=%+v err=%v", meta, err)
+		}
+	}
+}

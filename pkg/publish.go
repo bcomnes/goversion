@@ -65,7 +65,8 @@ type PublishOptions struct {
 	NoRelease bool
 	// StageRelease leaves the release as a draft and defers downstream publication steps.
 	StageRelease bool
-	// FinalizeRelease publishes an existing draft without running pre-publish or uploading assets.
+	// FinalizeRelease publishes an existing draft for an already published tag without
+	// pushing the source branch, running pre-publish, or uploading assets.
 	FinalizeRelease bool
 	// ExpectedReleaseAssets lists exact uploaded asset names required for finalization.
 	ExpectedReleaseAssets []string
@@ -319,7 +320,8 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		}
 	}
 
-	if options.Tag != "" && options.MajorBranch {
+	updateMajor := options.MajorBranch && !options.StageRelease
+	if options.Tag != "" && updateMajor {
 		return meta, errors.New("tagged publishing cannot be combined with major branch publishing")
 	}
 
@@ -365,15 +367,23 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if err := inspectPublishRemote(ctx, workDir, &meta, &gitState, runner); err != nil {
 		return meta, err
 	}
-	if err := inspectPublishMajorBranch(ctx, workDir, &meta, &gitState, runner, options.MajorBranch); err != nil {
+	if options.FinalizeRelease {
+		if gitState.remoteTagCommit == "" {
+			return meta, fmt.Errorf("cannot finalize %s: tag is not on remote %s; stage the release first", meta.Tag, meta.Remote)
+		}
+		meta.BranchStatus = PublishStepSkipped
+	}
+	if err := inspectPublishMajorBranch(ctx, workDir, &meta, &gitState, runner, updateMajor); err != nil {
 		return meta, err
 	}
 
 	assetsConfigured := !options.FinalizeRelease && hasConfiguredReleaseAssets(options)
 	if options.DryRun {
-		publishProgress(options.Progress, "Validating Git ref publication (dry run)")
-		if err := validatePublishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
-			return meta, err
+		if !options.FinalizeRelease {
+			publishProgress(options.Progress, "Validating Git ref publication (dry run)")
+			if err := validatePublishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
+				return meta, err
+			}
 		}
 		meta.PrePublishStatus = PublishStepSkipped
 		if !options.FinalizeRelease {
@@ -446,9 +456,11 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if err := ctx.Err(); err != nil {
 		return meta, err
 	}
-	publishProgress(options.Progress, "Publishing Git refs")
-	if err := publishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
-		return meta, err
+	if !options.FinalizeRelease {
+		publishProgress(options.Progress, "Publishing Git refs")
+		if err := publishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
+			return meta, err
+		}
 	}
 	if err := publishGitHubRelease(ctx, workDir, gitState.remoteURL, &meta, runner, githubReleaseOptions{
 		disabled:         options.NoRelease,
