@@ -1,0 +1,55 @@
+package goversion
+
+import (
+	"io"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+// publishHookEnv returns the structured environment variables exposed to publish lifecycle hooks.
+func publishHookEnv(meta PublishMeta, dryRun bool) []string {
+	return []string{
+		"GOVERSION_VERSION=" + strings.TrimPrefix(meta.Version, "v"),
+		"GOVERSION_TAG=" + meta.Tag,
+		"GOVERSION_COMMIT=" + meta.HeadCommit,
+		"GOVERSION_BRANCH=" + meta.Branch,
+		"GOVERSION_MODULE_PATH=" + meta.ModulePath,
+		"GOVERSION_DRY_RUN=" + strconv.FormatBool(dryRun),
+	}
+}
+
+// publishHookShell returns the platform shell executable and command flag for publish hooks.
+func publishHookShell() (string, string) {
+	if runtime.GOOS == "windows" {
+		return "cmd", "/C"
+	}
+	return "sh", "-c"
+}
+
+// planPublishHook reports whether a publish lifecycle hook would run during a dry run.
+func planPublishHook(command string) PublishStepStatus {
+	if strings.TrimSpace(command) == "" {
+		return PublishStepSkipped
+	}
+	return PublishStepPlanned
+}
+
+// runPublishHook executes a configured pre-publish or post-publish command in workDir.
+func runPublishHook(stage, command, workDir string, meta PublishMeta, dryRun bool, runner publishCommandRunner, progress io.Writer) (PublishStepStatus, error) {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return PublishStepSkipped, nil
+	}
+	if dryRun {
+		return PublishStepPlanned, nil
+	}
+
+	publishProgress(progress, "Running "+stage+" hook")
+	shell, flag := publishHookShell()
+	output, err := runner.Run(workDir, publishHookEnv(meta, dryRun), shell, flag, trimmed)
+	if err != nil {
+		return PublishStepPending, publishCommandError("run "+stage+" hook", output, err, shell, flag, trimmed)
+	}
+	return PublishStepCompleted, nil
+}

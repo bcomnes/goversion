@@ -35,9 +35,9 @@ goversion publish # publish Git refs and a GitHub Release, then seed the Go prox
 
 - **Semantic Version Bumping:** Support for bumping versions using keywords (major, minor, patch, premajor, preminor, prepatch, prerelease, and from-git) or setting an explicit version.
 - **Git Integration:** Automatically stages updated files, commits changes with the new version as the commit message, and creates the canonical Go module tag (`vX.Y.Z` at the repository root or `<module-dir>/vX.Y.Z` for a nested module).
-- **Go Module Publishing:** Validates a release, atomically publishes only incomplete Git refs, creates or reuses a GitHub Release through `gh`, and seeds the Go module proxy.
+- **Go Module Publishing:** Validates a release, runs optional pre-publish and post-publish hooks, atomically publishes only incomplete Git refs, creates or reuses a GitHub Release with optional asset uploads through `gh`, and seeds the Go module proxy.
 - **CLI and Library:** Offers both a command-line interface for quick version updates and a library for integrating version management into your applications.
-- **Flexible Configuration:** Specify the path to your version file and include additional files for Git staging.
+- **Repository Configuration:** Supports an optional `.config/goversion.json` (or root-level `goversion.json` / `.goversion.json`) config file so local releases and CI workflows share defaults while allowing CLI flags to override them.
 - **Module Path Updates:** Updates `go.mod`, package self-imports, and documentation references for major versions that require a `/vN` suffix.
 - **Supplemental File Bumping:** Bump a semantic version in additional Go project metadata files by finding and replacing the first semantic version.
 - **Post-bump Hooks:** Run custom scripts after version bumping but before committing, with access to old and new version via environment variables.
@@ -75,28 +75,41 @@ A dry run performs the publishing preflight without changing remote state.
 
 ```mermaid
 flowchart TD
-    A[Run goversion publish] --> B[Validate root go.mod, version, worktree, branch, and local tag]
+    A[Run goversion publish] --> B[Validate module go.mod, version, worktree, branch, and local tag]
     B --> C{Remote tag state}
     C -- Different commit --> D[Stop with a conflict]
-    C -- Missing --> E[Atomically push branch and tag]
-    C -- Same commit --> F[Skip tag and publish branch only if needed]
-    E --> G[Confirm the remote tag]
+    C -- Valid --> PRE{Pre-publish hook configured?}
+    PRE -- Yes --> PRERUN[Run pre-publish hook]
+    PRE -- No --> PUSH{Remote refs needed?}
+    PRERUN --> PUSH
+    PUSH -- Missing --> E[Atomically push branch and tag]
+    PUSH -- Already current --> F[Reuse existing remote refs]
+    E --> G[Confirm remote branch and tag]
     F --> G
     G --> H{GitHub Release enabled?}
-    H -- No --> I[Skip GitHub Release]
+    H -- No --> I[Skip GitHub Release and assets]
     H -- Yes --> J{gh installed and authenticated?}
-    J -- No --> K[Warn and skip GitHub Release]
+    J -- No --> K[Warn and skip GitHub Release and assets]
     J -- Yes --> L{Release already exists?}
     L -- Yes --> M[Reuse existing release]
     L -- No --> N[Create release with generated notes]
-    I --> O{Go proxy enabled?}
+    M --> AS{Release assets configured?}
+    N --> AS
+    AS -- Yes --> ASU["Upload assets with gh --clobber"]
+    AS -- No --> O{Go proxy enabled?}
+    ASU --> O
+    I --> O
     K --> O
-    M --> O
-    N --> O
-    O -- No --> P[Publishing complete]
+    O -- No --> MAJ{Major branch enabled?}
     O -- Yes --> Q[Run go mod download for module at version]
     Q --> R[Go proxy seeded and verified]
-    R --> P
+    R --> MAJ
+    MAJ -- Yes --> MAJRUN[Update moving vN branch]
+    MAJ -- No --> POST{Post-publish hook configured?}
+    MAJRUN --> POST
+    POST -- Yes --> POSTRUN[Run post-publish hook]
+    POST -- No --> P[Publishing complete]
+    POSTRUN --> P
 ```
 
 ## Install
@@ -135,6 +148,7 @@ go tool github.com/bcomnes/goversion/v2 publish [flags]
 
 #### Flags
 
+- `-config`: Path to a goversion JSON config file. (Defaults to `.config/goversion.json`, `goversion.json`, or `.goversion.json`; pass `-config=""` to disable config loading)
 - `-workdir`: Go module working directory used for versioning paths, Git operations, and post-bump execution. (Default: `.`)
 - `-version-file`: Path to the Go file containing the version declaration, relative to `-workdir`. (Default: `./version.go`)
 - `-file`: Additional file to include in the commit. This flag can be used multiple times.
@@ -310,23 +324,95 @@ A remote tag pointing to a different commit is rejected.
 
 Once validated, `goversion`:
 
-1. Atomically pushes branch and version-tag refs that are not already published.
-2. Creates or reuses a GitHub Release with generated notes through `gh`.
-3. Downloads and verifies the module through the Go proxy.
+1. Optionally runs `-pre-publish <cmd>` before mutating remote state and validates any configured release assets.
+2. Atomically pushes branch and version-tag refs that are not already published.
+3. Creates or reuses a GitHub Release with generated notes through `gh` and optionally uploads release assets with `--clobber`.
+4. Downloads and verifies the module through the Go proxy.
+5. Optionally updates the moving `vN` branch when `-major-branch` is enabled.
+6. Optionally runs `-post-publish <cmd>` after publishing completes.
 
 #### Customize publishing
 
 | Option | Purpose |
 | --- | --- |
+| `-config path` | Load defaults from a JSON config file; pass `-config=""` to skip auto-discovery. |
 | `-remote upstream` | Push to a different Git remote. |
 | `-proxy https://proxy.golang.org` | Select the Go module proxy. |
-| `-no-release` | Skip the GitHub Release. |
+| `-no-release` | Skip the GitHub Release and release asset uploads. |
 | `-no-proxy` | Skip proxy access, for example for a private module. |
 | `-timeout 5m` | Change the two-minute per-command timeout; `-timeout=-1s` disables it. |
 | `-major-branch` | Update a moving `vN` branch for GitHub Action consumers after publishing succeeds. |
+| `-pre-publish cmd` | Run a shell command after preflight validation and before `git push`. |
+| `-post-publish cmd` | Run a shell command after publishing completes. |
+| `-release-asset path` | Repeatable file path or glob pattern uploaded to the GitHub Release via `gh release upload --clobber`. |
+| `-release-assets-dir dir` | Upload all regular files in `dir` to the GitHub Release via `gh release upload --clobber`. |
 
-If `gh` is missing or unauthenticated, publishing continues with a warning and no GitHub Release.
+If `gh` is missing or unauthenticated, publishing continues with a warning and skips the GitHub Release and asset uploads.
 Errors from an available, authenticated `gh` remain fatal.
+
+#### Dry-run preflight contract
+
+`goversion publish -dry` is guaranteed to act as a fast fail-early preflight check.
+It exits non-zero on any local or remote precondition failure, including a dirty worktree, mismatched `go.mod` major version, detached `HEAD`, missing or mismatched local tag at `HEAD`, remote tag conflict, or non-fast-forward remote branch.
+During `-dry`, `goversion publish` does not execute `-pre-publish` or `-post-publish` hooks, does not push Git refs, does not create a GitHub Release or upload assets, and does not seed the Go proxy.
+This makes `goversion publish -dry` safe to run before expensive local binary builds or release automation.
+
+#### Publish hooks
+
+`-pre-publish <cmd>` runs after preflight validation and before `git push`, so a failed test suite or binary build aborts cleanly before mutating remote state.
+`-post-publish <cmd>` runs after publishing completes, for notifying downstream package managers or running post-release automation.
+Both hooks execute in the working directory through the platform shell (`sh -c` on Unix, `cmd /C` on Windows) and receive these structured environment variables:
+
+- `GOVERSION_VERSION`: Semantic version without a leading `v` prefix (for example `1.2.3`).
+- `GOVERSION_TAG`: Canonical Git release tag (for example `v1.2.3` or `tools/widget/v1.2.3`).
+- `GOVERSION_COMMIT`: Full `HEAD` commit hash.
+- `GOVERSION_BRANCH`: Current Git branch name.
+- `GOVERSION_MODULE_PATH`: Module path from `go.mod`.
+- `GOVERSION_DRY_RUN`: `"false"` during publish execution.
+
+#### Release asset uploads
+
+Use repeatable `-release-asset <path-or-glob>` flags or `-release-assets-dir <dir>` to attach release artifacts (such as tarballs and `SHA256SUMS.txt`) to the GitHub Release via `gh release upload <tag> --repo <repo> --clobber`.
+Assets are resolved after `-pre-publish` completes and before `git push`, so missing artifacts abort cleanly before remote state changes.
+Duplicate asset paths are deduplicated automatically, while distinct paths with colliding basenames are rejected.
+Asset uploads are skipped under `-no-release` and previewed under `-dry` (warning without failing if assets have not been built yet).
+
+#### Repository configuration file
+
+Both `goversion` and `goversion publish` automatically discover an optional repository JSON config file when `-config` is not specified.
+Discovery searches from the working directory up to the enclosing Git repository or Go module root, checking these locations in priority order:
+
+1. `.config/goversion.json`
+2. `goversion.json`
+3. `.goversion.json`
+
+Explicit CLI flags always override values loaded from the config file.
+Pass `-config <path>` to load a specific file or `-config=""` to ignore repository config files.
+Unknown keys (such as `$schema` or CI-only fields) are ignored so local releases and CI workflows can share a single config file.
+Relative paths in the config file are resolved relative to the project working directory.
+
+```json
+{
+  "workDir": ".",
+  "versionFile": "./version.go",
+  "files": ["CHANGELOG.md"],
+  "bumpFiles": ["docs/version.txt"],
+  "postBump": "./scripts/update-docs.sh",
+  "skipDocs": false,
+  "publish": {
+    "remote": "origin",
+    "proxy": "https://proxy.golang.org",
+    "timeout": "2m",
+    "noProxy": false,
+    "noRelease": false,
+    "majorBranch": false,
+    "prePublish": "./scripts/build-release.sh",
+    "postPublish": "./scripts/notify.sh",
+    "releaseAssets": ["dist/*.tar.gz", "dist/SHA256SUMS.txt"],
+    "releaseAssetsDir": "dist"
+  }
+}
+```
 
 #### Publish a nested module
 
@@ -343,7 +429,7 @@ Tags belonging to other modules are ignored; each invocation versions or publish
 #### Retry a failed publish
 
 Run `goversion publish` again after fixing the failure.
-It rechecks Git and GitHub state, skips refs already pointing to the expected commit, and reuses an existing GitHub Release.
+It rechecks Git and GitHub state, skips refs already pointing to the expected commit, and reuses an existing GitHub Release (re-uploading configured assets with `--clobber`).
 Each stage reports `planned`, `completed`, `reused`, or `skipped`, with command output streamed as it runs.
 
 Proxy seeding retries recognized transient HTTP and network failures up to three times with short backoff; permanent failures are not retried.

@@ -9,16 +9,17 @@ import (
 	"golang.org/x/mod/semver"
 )
 
-// publishGitHubRelease plans, creates, or reuses the release associated with meta.Tag.
-func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner publishCommandRunner, disabled, dryRun bool) error {
+// publishGitHubRelease plans, creates, or reuses the release associated with meta.Tag
+// and returns the resolved GitHub repository identifier when a release is available.
+func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner publishCommandRunner, disabled, dryRun bool) (string, error) {
 	if disabled {
 		meta.ReleaseStatus = PublishStepSkipped
-		return nil
+		return "", nil
 	}
 	if _, err := runner.LookPath("gh"); err != nil {
 		meta.ReleaseStatus = PublishStepSkipped
 		meta.Warnings = append(meta.Warnings, "GitHub release skipped because gh was not found; install GitHub CLI and run gh auth login before publishing the release")
-		return nil
+		return "", nil
 	}
 
 	authArgs := []string{"auth", "status"}
@@ -28,7 +29,7 @@ func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner p
 	authOutput, err := runner.Run(workDir, nil, "gh", authArgs...)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
+			return "", publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
 		}
 		meta.ReleaseStatus = PublishStepSkipped
 		warning := "GitHub release skipped because gh authentication failed; run gh auth login and retry"
@@ -36,17 +37,17 @@ func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner p
 			warning += ": " + detail
 		}
 		meta.Warnings = append(meta.Warnings, warning)
-		return nil
+		return "", nil
 	}
 
 	repoArgs := []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}
 	repoOutput, err := runner.Run(workDir, nil, "gh", repoArgs...)
 	if err != nil {
-		return publishCommandError("resolve GitHub repository for remote", repoOutput, err, "gh", repoArgs...)
+		return "", publishCommandError("resolve GitHub repository for remote", repoOutput, err, "gh", repoArgs...)
 	}
 	repo := strings.TrimSpace(string(repoOutput))
 	if repo == "" {
-		return errors.New("gh repo view returned an empty repository name")
+		return "", errors.New("gh repo view returned an empty repository name")
 	}
 	if host := gitRemoteHost(remoteURL); host != "" {
 		repo = host + "/" + repo
@@ -56,14 +57,14 @@ func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner p
 	viewOutput, viewErr := runner.Run(workDir, nil, "gh", viewArgs...)
 	if viewErr == nil {
 		meta.ReleaseStatus = PublishStepReused
-		return recordReleaseURL(meta, viewOutput)
+		return repo, recordReleaseURL(meta, viewOutput)
 	}
 	if !githubReleaseNotFound(viewOutput) {
-		return publishCommandError("inspect GitHub release", viewOutput, viewErr, "gh", viewArgs...)
+		return "", publishCommandError("inspect GitHub release", viewOutput, viewErr, "gh", viewArgs...)
 	}
 	if dryRun {
 		meta.ReleaseStatus = PublishStepPlanned
-		return nil
+		return repo, nil
 	}
 
 	createArgs := []string{"release", "create", meta.Tag, "--verify-tag", "--generate-notes", "--title", meta.Tag, "--repo", repo}
@@ -73,16 +74,16 @@ func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner p
 	createOutput, err := runner.Run(workDir, nil, "gh", createArgs...)
 	if err == nil {
 		meta.ReleaseStatus = PublishStepCompleted
-		return recordReleaseURL(meta, createOutput)
+		return repo, recordReleaseURL(meta, createOutput)
 	}
 	if strings.Contains(strings.ToLower(string(createOutput)), "already exists") {
 		viewOutput, viewErr = runner.Run(workDir, nil, "gh", viewArgs...)
 		if viewErr == nil {
 			meta.ReleaseStatus = PublishStepReused
-			return recordReleaseURL(meta, viewOutput)
+			return repo, recordReleaseURL(meta, viewOutput)
 		}
 	}
-	return publishCommandError("create GitHub release", createOutput, err, "gh", createArgs...)
+	return "", publishCommandError("create GitHub release", createOutput, err, "gh", createArgs...)
 }
 
 // recordReleaseURL stores and validates a URL returned by a gh release command.

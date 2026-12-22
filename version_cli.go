@@ -29,6 +29,7 @@ func runVersionCommand(arguments []string, output, errorOutput io.Writer) int {
 	flags.SetOutput(errorOutput)
 	workDir := flags.String("workdir", ".", "Go module working directory; relative file and script paths are resolved within it")
 	versionFile := flags.String("version-file", "./version.go", "Path to the Go file containing the version declaration")
+	configPath := flags.String("config", "", "Path to a goversion JSON config file (defaults to .config/goversion.json, goversion.json, or .goversion.json)")
 	var extraFiles arrayFlags
 	flags.Var(&extraFiles, "file", "Additional file to stage and commit. May be repeated.")
 	var bumpFiles arrayFlags
@@ -66,6 +67,35 @@ func runVersionCommand(arguments []string, output, errorOutput io.Writer) int {
 		fmt.Fprintln(errorOutput, "Error: <version-bump> positional argument is required")
 		printVersionUsage(errorOutput, flags)
 		return 1
+	}
+
+	setFlags := visitedFlags(flags)
+	searchDir := "."
+	if setFlags["workdir"] {
+		searchDir = *workDir
+	}
+	cfg, err := loadCLIConfig(searchDir, *configPath, setFlags["config"])
+	if err != nil {
+		fmt.Fprintln(errorOutput, "Error:", err)
+		return 1
+	}
+	if !setFlags["workdir"] && cfg.WorkDir != "" {
+		*workDir = cfg.WorkDir
+	}
+	if !setFlags["version-file"] && cfg.VersionFile != "" {
+		*versionFile = cfg.VersionFile
+	}
+	if !setFlags["file"] && len(cfg.Files) > 0 {
+		extraFiles = append(arrayFlags(nil), cfg.Files...)
+	}
+	if !setFlags["bump-file"] && len(cfg.BumpFiles) > 0 {
+		bumpFiles = append(arrayFlags(nil), cfg.BumpFiles...)
+	}
+	if !setFlags["post-bump"] && cfg.PostBump != "" {
+		*postBump = cfg.PostBump
+	}
+	if !setFlags["skip-docs"] && cfg.SkipDocs != nil {
+		*skipDocs = *cfg.SkipDocs
 	}
 
 	displayWorkDir, err := filepath.Abs(*workDir)
