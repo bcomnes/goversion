@@ -92,12 +92,11 @@ flowchart TD
     J -- No --> K[Warn and skip GitHub Release and assets]
     J -- Yes --> L{Release already exists?}
     L -- Yes --> M[Reuse existing release]
-    L -- No --> N[Create release with generated notes]
-    M --> AS{Release assets configured?}
+    L -- No --> N[Create draft with generated notes]
+    M --> AS[Upload configured assets or verify immutable assets]
     N --> AS
-    AS -- Yes --> ASU["Upload assets with gh --clobber"]
-    AS -- No --> O{Go proxy enabled?}
-    ASU --> O
+    AS --> PUB[Publish if still a draft]
+    PUB --> O{Go proxy enabled?}
     I --> O
     K --> O
     O -- No --> MAJ{Major branch enabled?}
@@ -326,7 +325,7 @@ Once validated, `goversion`:
 
 1. Optionally runs `-pre-publish <cmd>` before mutating remote state and validates any configured release assets.
 2. Atomically pushes branch and version-tag refs that are not already published.
-3. Creates or reuses a GitHub Release with generated notes through `gh` and optionally uploads release assets with `--clobber`.
+3. Creates or resumes a GitHub Release draft, uploads configured assets, and publishes the draft only after the uploads succeed.
 4. Downloads and verifies the module through the Go proxy.
 5. Optionally updates the moving `vN` branch when `-major-branch` is enabled.
 6. Optionally runs `-post-publish <cmd>` after publishing completes.
@@ -345,6 +344,37 @@ This mode does not move the tag, change the checkout, or require a clean worktre
 Hooks and release assets still use the configured working directory, so build assets from the release commit if they need to match it.
 `-tag` cannot be combined with `-major-branch`.
 
+#### Stage and finalize a multi-host release (opt-in)
+
+The default `goversion publish` still stages and publishes the release in one invocation.
+For most GitHub Actions workflows, upload build outputs as workflow artifacts in the matrix, then download them and run ordinary `goversion publish` once in a dependent job.
+
+If runners need to upload directly to a GitHub Release draft, prepare the release tag and push it before starting the matrix.
+Run a single `goversion publish -tag v1.2.3 -stage-release` from a coordinator to create the draft before starting parallel uploads (supply only coordinator-owned assets, or no assets).
+Each builder should check out the same tag, stage only its own uniquely named assets, and have GitHub `contents: write` permission.
+For example, with asset patterns explicitly scoped to that builder:
+
+```bash
+goversion publish -tag v1.2.3 -stage-release -release-asset dist/tool-linux-amd64.tar.gz
+```
+
+Staging runs `pre-publish` if configured but skips publishing the draft, seeding the Go proxy, updating the moving major branch, and running `post-publish`.
+Configure hooks and asset paths so each staging job only builds and uploads its own files.
+
+After all builders succeed, run one finalization job with `contents: write` and the complete list of expected asset names:
+
+```bash
+goversion publish -tag v1.2.3 -finalize-release \
+  -expected-release-asset tool-linux-amd64.tar.gz \
+  -expected-release-asset tool-darwin-arm64.tar.gz
+```
+
+Finalization requires an existing release and verifies each listed name is fully uploaded before publishing the draft and running the remaining publish steps.
+It requires the tag to already exist on the remote.
+It does not push the source branch or tag, run `pre-publish`, or upload local files.
+Use the pinned `goversion` CLI directly for these stages in a `go-bump` workflow; don't invoke `go-bump` separately in each job, since it creates a new version commit and tag.
+As with standard publishing, explicit `-tag` cannot be combined with `-major-branch`.
+
 #### Customize publishing
 
 | Option | Purpose |
@@ -353,6 +383,9 @@ Hooks and release assets still use the configured working directory, so build as
 | `-tag v1.2.3` | Publish an exact local tag without pushing the checkout branch. |
 | `-remote upstream` | Push to a different Git remote. |
 | `-proxy https://proxy.golang.org` | Select the Go module proxy. |
+| `-stage-release` | Upload assets to a draft and defer release publication and downstream steps. |
+| `-finalize-release` | Check the expected assets and publish an existing draft without pushing source refs, building, or uploading. |
+| `-expected-release-asset name` | Repeatable exact name of an uploaded asset required for finalization. |
 | `-no-release` | Skip the GitHub Release and release asset uploads. |
 | `-no-proxy` | Skip proxy access, for example for a private module. |
 | `-timeout 5m` | Change the two-minute per-command timeout; `-timeout=-1s` disables it. |
@@ -446,7 +479,9 @@ Tags belonging to other modules are ignored; each invocation versions or publish
 #### Retry a failed publish
 
 Run `goversion publish` again after fixing the failure.
-It rechecks Git and GitHub state, skips refs already pointing to the expected commit, and reuses an existing GitHub Release (re-uploading configured assets with `--clobber`).
+It rechecks Git and GitHub state, skips refs already pointing to the expected commit, and resumes a draft if an upload failed.
+For a published mutable release it re-uploads configured assets with `--clobber`.
+For a published immutable release it verifies the configured files against the published asset digests without modifying the release.
 Each stage reports `planned`, `completed`, `reused`, or `skipped`, with command output streamed as it runs.
 
 Proxy seeding retries recognized transient HTTP and network failures up to three times with short backoff; permanent failures are not retried.

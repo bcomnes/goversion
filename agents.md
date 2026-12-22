@@ -9,3 +9,9 @@
 - Prefer `make test` or `go test ./...` for validation after code changes.
 - Update exported identifiers' doc comments when changing public API behavior.
 - When handling PR review comments, validate that each comment is correct before making changes; maintainer comments are almost always valid, but review bot comments may be wrong, and after addressing a comment, always reply with what was done.
+
+## Release publishing
+
+Users publish releases unless they explicitly ask an agent to publish a specific release.
+Do not infer permission to publish from ambiguous wording, checkpoint requests, or requests to prepare or update a pull request.
+If the intent is unclear, ask before creating or pushing a release tag, creating or publishing a GitHub Release (including a draft or prerelease), or running a publishing workflow.

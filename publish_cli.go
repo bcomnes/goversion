@@ -27,6 +27,10 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	timeout := flags.Duration("timeout", 2*time.Minute, "Maximum duration of each external command; use a negative duration to disable")
 	prePublish := flags.String("pre-publish", "", "Shell command to execute after preflight validation and before pushing Git refs")
 	postPublish := flags.String("post-publish", "", "Shell command to execute after publishing completes")
+	stageRelease := flags.Bool("stage-release", false, "Upload assets to a draft without publishing the release")
+	finalizeRelease := flags.Bool("finalize-release", false, "Publish an existing draft without uploading assets or running pre-publish")
+	var expectedAssets arrayFlags
+	flags.Var(&expectedAssets, "expected-release-asset", "Exact uploaded asset name required before finalization. May be repeated.")
 	var releaseAssets arrayFlags
 	flags.Var(&releaseAssets, "release-asset", "File path or glob pattern to upload to the GitHub Release. May be repeated.")
 	releaseAssetsDir := flags.String("release-assets-dir", "", "Directory of regular files to upload to the GitHub Release")
@@ -69,28 +73,31 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	}
 
 	options := goversion.PublishOptions{
-		Tag:              *tag,
-		WorkDir:          *workDir,
-		VersionFile:      *versionFile,
-		Remote:           *remote,
-		Proxy:            *proxy,
-		DryRun:           *dryRun,
-		NoProxy:          *noProxy,
-		NoRelease:        *noRelease,
-		MajorBranch:      *majorBranch,
-		PrePublish:       *prePublish,
-		PostPublish:      *postPublish,
-		ReleaseAssets:    releaseAssets,
-		ReleaseAssetsDir: *releaseAssetsDir,
-		Timeout:          *timeout,
-		Progress:         errorOutput,
+		Tag:                   *tag,
+		WorkDir:               *workDir,
+		VersionFile:           *versionFile,
+		Remote:                *remote,
+		Proxy:                 *proxy,
+		DryRun:                *dryRun,
+		NoProxy:               *noProxy,
+		NoRelease:             *noRelease,
+		StageRelease:          *stageRelease,
+		FinalizeRelease:       *finalizeRelease,
+		ExpectedReleaseAssets: expectedAssets,
+		MajorBranch:           *majorBranch,
+		PrePublish:            *prePublish,
+		PostPublish:           *postPublish,
+		ReleaseAssets:         releaseAssets,
+		ReleaseAssetsDir:      *releaseAssetsDir,
+		Timeout:               *timeout,
+		Progress:              errorOutput,
 	}
 	if err := applyPublishConfig(&options, cfg, loadedConfigPath, setFlags); err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
 		return 1
 	}
 
-	assetsConfigured := len(options.ReleaseAssets) > 0 || strings.TrimSpace(options.ReleaseAssetsDir) != ""
+	assetsConfigured := !options.FinalizeRelease && (len(options.ReleaseAssets) > 0 || strings.TrimSpace(options.ReleaseAssetsDir) != "")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	meta, err := goversion.PublishContext(ctx, options)
@@ -104,6 +111,8 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 
 	if options.DryRun {
 		fmt.Fprintln(output, "Publish dry run successful; no remote state was changed.")
+	} else if options.StageRelease {
+		fmt.Fprintln(output, "GitHub release staged successfully!")
 	} else {
 		fmt.Fprintln(output, "Go module published successfully!")
 	}
@@ -115,7 +124,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	printHookStep(output, "Pre", meta.PrePublishStatus, options.PrePublish)
 	printPublishStep(output, "Branch", meta.BranchStatus, "publish branch", "published", "already current")
 	printPublishStep(output, "Tag", meta.TagStatus, "publish tag", "published", "already current")
-	printReleaseStep(output, meta)
+	printReleaseStep(output, meta, options.StageRelease)
 	printReleaseAssetsStep(output, meta, assetsConfigured)
 	printProxyStep(output, meta, options.Proxy)
 	printPublishStep(output, "Major", meta.MajorBranchStatus, "publish "+meta.MajorBranch, "published "+meta.MajorBranch, meta.MajorBranch+" already current")
@@ -187,15 +196,26 @@ func printPublishStep(output io.Writer, label string, status goversion.PublishSt
 }
 
 // printReleaseStep reports whether the GitHub Release was planned, created, reused, or skipped.
-func printReleaseStep(output io.Writer, meta goversion.PublishMeta) {
+func printReleaseStep(output io.Writer, meta goversion.PublishMeta, staging bool) {
 	detail := string(meta.ReleaseStatus)
 	switch meta.ReleaseStatus {
 	case goversion.PublishStepPlanned:
-		detail = "would create through gh"
+		detail = "would publish through gh"
+		if staging {
+			detail = "would create a draft through gh"
+		} else if meta.ReleaseURL != "" {
+			detail = "would publish draft at " + meta.ReleaseURL
+		}
 	case goversion.PublishStepCompleted:
-		detail = "created at " + meta.ReleaseURL
+		detail = "published at " + meta.ReleaseURL
+		if staging {
+			detail = "draft created at " + meta.ReleaseURL
+		}
 	case goversion.PublishStepReused:
 		detail = "already exists at " + meta.ReleaseURL
+		if staging {
+			detail = "reused draft at " + meta.ReleaseURL
+		}
 	case goversion.PublishStepSkipped:
 		detail = "skipped"
 	}
@@ -252,8 +272,16 @@ func printReleaseAssetsStep(output io.Writer, meta goversion.PublishMeta, config
 		for _, asset := range meta.ReleaseAssets {
 			fmt.Fprintf(output, "  %s\n", asset)
 		}
-	case goversion.PublishStepCompleted:
-		fmt.Fprintf(output, "%-8s uploaded %d %s\n", "Assets:", len(meta.ReleaseAssets), pluralizeAsset(len(meta.ReleaseAssets)))
+	case goversion.PublishStepCompleted, goversion.PublishStepReused:
+		action := "uploaded"
+		if meta.ReleaseAssetsStatus == goversion.PublishStepReused {
+			action = "verified"
+			if len(meta.ReleaseAssets) == 0 {
+				fmt.Fprintf(output, "%-8s no local files to verify; immutable assets cannot be replaced\n", "Assets:")
+				return
+			}
+		}
+		fmt.Fprintf(output, "%-8s %s %d %s\n", "Assets:", action, len(meta.ReleaseAssets), pluralizeAsset(len(meta.ReleaseAssets)))
 		for _, asset := range meta.ReleaseAssets {
 			fmt.Fprintf(output, "  %s\n", asset)
 		}
