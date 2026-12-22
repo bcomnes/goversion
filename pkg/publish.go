@@ -58,11 +58,26 @@ type PublishOptions struct {
 	DryRun bool
 	// NoProxy skips Go module proxy seeding.
 	NoProxy bool
-	// NoRelease skips GitHub Release creation.
+	// NoRelease skips GitHub Release creation and release asset uploads.
 	NoRelease bool
 	// MajorBranch publishes a moving vN branch for GitHub Action consumers.
 	MajorBranch bool
-	// Timeout limits each external git, gh, and go command.
+	// PrePublish is an optional shell command run after preflight validation and before pushing Git refs.
+	// It receives GOVERSION_VERSION, GOVERSION_TAG, GOVERSION_COMMIT, GOVERSION_BRANCH,
+	// GOVERSION_MODULE_PATH, and GOVERSION_DRY_RUN in its environment.
+	// It is planned rather than executed during a dry run.
+	PrePublish string
+	// PostPublish is an optional shell command run after publishing completes.
+	// It receives the same GOVERSION_* environment variables as PrePublish.
+	// It is planned rather than executed during a dry run.
+	PostPublish string
+	// ReleaseAssets lists optional file paths or glob patterns uploaded to the GitHub Release via gh.
+	// Relative paths are resolved against WorkDir.
+	ReleaseAssets []string
+	// ReleaseAssetsDir is an optional directory whose regular files are uploaded to the GitHub Release via gh.
+	// Relative paths are resolved against WorkDir.
+	ReleaseAssetsDir string
+	// Timeout limits each external git, gh, go, and hook command.
 	// It defaults to two minutes. A negative value disables the timeout.
 	Timeout time.Duration
 	// Progress receives status messages and live stdout and stderr from external commands.
@@ -86,32 +101,39 @@ type PublishMeta struct {
 	Remote string
 	// MajorBranch is the moving major-version branch derived from Version, such as v2.
 	MajorBranch string
+	// PrePublishStatus describes whether the pre-publish hook was planned, completed, or skipped.
+	PrePublishStatus PublishStepStatus
 	// BranchStatus describes whether the remote branch was planned, completed, or reused.
 	BranchStatus PublishStepStatus
 	// TagStatus describes whether the remote tag was planned, completed, or reused.
 	TagStatus PublishStepStatus
 	// ReleaseStatus describes whether the GitHub Release was planned, completed, reused, or skipped.
 	ReleaseStatus PublishStepStatus
+	// ReleaseAssetsStatus describes whether GitHub Release asset upload was planned, completed, or skipped.
+	ReleaseAssetsStatus PublishStepStatus
 	// ProxyStatus describes whether proxy seeding was planned, completed, or skipped.
 	ProxyStatus PublishStepStatus
 	// MajorBranchStatus describes whether the moving major branch was planned, completed, reused, or skipped.
 	MajorBranchStatus PublishStepStatus
+	// PostPublishStatus describes whether the post-publish hook was planned, completed, or skipped.
+	PostPublishStatus PublishStepStatus
 	// ReleaseURL is the URL of the created or reused GitHub Release.
 	ReleaseURL string
+	// ReleaseAssets lists the resolved asset paths planned for upload or uploaded to the GitHub Release.
+	ReleaseAssets []string
 	// Warnings contains non-fatal conditions encountered while publishing.
 	Warnings []string
 }
 
 type publishCommandRunner interface {
-	Run(dir string, env []string, name string, args ...string) ([]byte, error)
-	RunCaptured(dir string, env []string, name string, args ...string) ([]byte, error)
+	Run(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
+	RunCaptured(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
 	LookPath(name string) (string, error)
 	TempDir(pattern string) (string, error)
-	Sleep(duration time.Duration) error
+	Sleep(ctx context.Context, duration time.Duration) error
 }
 
 type execPublishCommandRunner struct {
-	ctx     context.Context
 	timeout time.Duration
 	output  io.Writer
 }
@@ -131,18 +153,17 @@ func (output *publishCommandOutput) Write(data []byte) (int, error) {
 }
 
 // Run executes a command while streaming and capturing its combined output.
-func (runner execPublishCommandRunner) Run(dir string, env []string, name string, args ...string) ([]byte, error) {
-	return runner.run(dir, env, runner.output, name, args...)
+func (runner execPublishCommandRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	return runner.run(ctx, dir, env, runner.output, name, args...)
 }
 
 // RunCaptured executes a command without streaming its captured output.
-func (runner execPublishCommandRunner) RunCaptured(dir string, env []string, name string, args ...string) ([]byte, error) {
-	return runner.run(dir, env, nil, name, args...)
+func (runner execPublishCommandRunner) RunCaptured(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	return runner.run(ctx, dir, env, nil, name, args...)
 }
 
 // run applies the configured cancellation, timeout, environment, and output handling.
-func (runner execPublishCommandRunner) run(dir string, env []string, streamed io.Writer, name string, args ...string) ([]byte, error) {
-	parent := runner.ctx
+func (runner execPublishCommandRunner) run(parent context.Context, dir string, env []string, streamed io.Writer, name string, args ...string) ([]byte, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -180,9 +201,8 @@ func (execPublishCommandRunner) TempDir(pattern string) (string, error) {
 	return os.MkdirTemp("", pattern)
 }
 
-// Sleep waits for duration or returns early when the publish context is canceled.
-func (runner execPublishCommandRunner) Sleep(duration time.Duration) error {
-	ctx := runner.ctx
+// Sleep waits for duration or returns early when ctx is canceled.
+func (execPublishCommandRunner) Sleep(ctx context.Context, duration time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -199,32 +219,51 @@ func (runner execPublishCommandRunner) Sleep(duration time.Duration) error {
 // Publish publishes an existing version commit and tag as a Go module release.
 //
 // Publish validates the selected module, clean worktree, current branch,
-// and local version tag before changing remote state. It pushes only incomplete
-// Git refs, creates or reuses a GitHub Release through gh, and seeds the
-// configured Go module proxy. Missing or unauthenticated gh support produces a
-// warning and skips the GitHub Release. Retrying Publish after a failure reuses
-// completed Git refs and an existing GitHub Release before continuing.
+// local version tag at HEAD, and remote refs before running any hooks or changing
+// remote state. With DryRun enabled, Publish acts as a fail-early preflight check
+// that returns a non-zero error on any local or remote precondition failure without
+// executing hooks or mutating remote state.
+//
+// When publishing, Publish optionally runs PrePublish, pushes only incomplete
+// Git refs, creates or reuses a GitHub Release through gh, optionally uploads
+// release assets with --clobber, seeds the configured Go module proxy, optionally
+// updates the moving major branch, and optionally runs PostPublish. Missing or
+// unauthenticated gh support produces a warning and skips the GitHub Release and
+// asset upload. Retrying Publish after a failure reuses completed Git refs and an
+// existing GitHub Release before continuing.
 func Publish(options PublishOptions) (PublishMeta, error) {
 	return PublishContext(context.Background(), options)
 }
 
 // PublishContext behaves like Publish and cancels active external commands when ctx is done.
 func PublishContext(ctx context.Context, options PublishOptions) (PublishMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	timeout := options.Timeout
 	if timeout == 0 {
 		timeout = defaultPublishTimeout
 	}
-	return publish(options, execPublishCommandRunner{ctx: ctx, timeout: timeout, output: options.Progress})
+	return publish(ctx, options, execPublishCommandRunner{timeout: timeout, output: options.Progress})
 }
 
 // publish coordinates publication using an injectable command runner.
-func publish(options PublishOptions, runner publishCommandRunner) (PublishMeta, error) {
+func publish(ctx context.Context, options PublishOptions, runner publishCommandRunner) (PublishMeta, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	meta := PublishMeta{
-		BranchStatus:      PublishStepPending,
-		TagStatus:         PublishStepPending,
-		ReleaseStatus:     PublishStepPending,
-		ProxyStatus:       PublishStepPending,
-		MajorBranchStatus: PublishStepPending,
+		PrePublishStatus:    PublishStepPending,
+		BranchStatus:        PublishStepPending,
+		TagStatus:           PublishStepPending,
+		ReleaseStatus:       PublishStepPending,
+		ReleaseAssetsStatus: PublishStepPending,
+		ProxyStatus:         PublishStepPending,
+		MajorBranchStatus:   PublishStepPending,
+		PostPublishStatus:   PublishStepPending,
+	}
+	if err := ctx.Err(); err != nil {
+		return meta, err
 	}
 
 	publishProgress(options.Progress, "Validating module and version")
@@ -283,25 +322,29 @@ func publish(options PublishOptions, runner publishCommandRunner) (PublishMeta, 
 	meta.MajorBranch = semver.Major(version)
 
 	publishProgress(options.Progress, "Inspecting local and remote Git state")
-	gitState, err := inspectPublishGit(workDir, modPath, &meta, runner)
+	gitState, err := inspectPublishGit(ctx, workDir, modPath, &meta, runner)
 	if err != nil {
 		return meta, err
 	}
-	if err := inspectPublishMajorBranch(workDir, &meta, &gitState, runner, options.MajorBranch); err != nil {
+	if err := inspectPublishMajorBranch(ctx, workDir, &meta, &gitState, runner, options.MajorBranch); err != nil {
 		return meta, err
 	}
 
+	assetsConfigured := hasConfiguredReleaseAssets(options)
 	if options.DryRun {
 		publishProgress(options.Progress, "Validating Git ref publication (dry run)")
-		if err := validatePublishGitRefs(workDir, &meta, gitState, runner); err != nil {
+		if err := validatePublishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
 			return meta, err
 		}
-		if options.NoRelease {
-			publishProgress(options.Progress, "Skipping GitHub Release")
-		} else {
-			publishProgress(options.Progress, "Checking GitHub Release")
-		}
-		if err := publishGitHubRelease(workDir, gitState.remoteURL, &meta, runner, options.NoRelease, true); err != nil {
+		meta.PrePublishStatus = planPublishHook(options.PrePublish)
+		if err := publishGitHubRelease(ctx, workDir, gitState.remoteURL, &meta, runner, githubReleaseOptions{
+			disabled:         options.NoRelease,
+			dryRun:           true,
+			assetsConfigured: assetsConfigured,
+			assetPatterns:    options.ReleaseAssets,
+			assetsDir:        options.ReleaseAssetsDir,
+			progress:         options.Progress,
+		}); err != nil {
 			return meta, err
 		}
 		planPublishProxy(&meta, options.NoProxy)
@@ -310,22 +353,59 @@ func publish(options PublishOptions, runner publishCommandRunner) (PublishMeta, 
 		} else {
 			publishProgress(options.Progress, "Skipping moving major branch")
 		}
-		if err := publishMajorBranch(workDir, &meta, gitState, runner, true, options.MajorBranch); err != nil {
+		if err := publishMajorBranch(ctx, workDir, &meta, gitState, runner, true, options.MajorBranch); err != nil {
 			return meta, err
 		}
+		meta.PostPublishStatus = planPublishHook(options.PostPublish)
 		return meta, nil
 	}
 
-	publishProgress(options.Progress, "Publishing Git refs")
-	if err := publishGitRefs(workDir, &meta, gitState, runner); err != nil {
+	if err := ctx.Err(); err != nil {
 		return meta, err
 	}
-	if options.NoRelease {
-		publishProgress(options.Progress, "Skipping GitHub Release")
-	} else {
-		publishProgress(options.Progress, "Creating or reusing GitHub Release")
+	githubAuthVerified := false
+	if !options.NoRelease && assetsConfigured {
+		publishProgress(options.Progress, "Checking GitHub CLI authentication")
+		if err := preflightGitHubReleaseAuth(ctx, workDir, gitState.remoteURL, runner); err != nil {
+			return meta, err
+		}
+		githubAuthVerified = true
 	}
-	if err := publishGitHubRelease(workDir, gitState.remoteURL, &meta, runner, options.NoRelease, false); err != nil {
+
+	if err := ctx.Err(); err != nil {
+		return meta, err
+	}
+	meta.PrePublishStatus, err = runPublishHook(ctx, "pre-publish", options.PrePublish, workDir, meta, runner, options.Progress)
+	if err != nil {
+		return meta, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return meta, err
+	}
+	var resolvedAssets []string
+	if !options.NoRelease && assetsConfigured {
+		resolvedAssets, _, err = resolvePublishReleaseAssets(workDir, options.ReleaseAssets, options.ReleaseAssetsDir, false)
+		if err != nil {
+			return meta, err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return meta, err
+	}
+	publishProgress(options.Progress, "Publishing Git refs")
+	if err := publishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
+		return meta, err
+	}
+	if err := publishGitHubRelease(ctx, workDir, gitState.remoteURL, &meta, runner, githubReleaseOptions{
+		disabled:         options.NoRelease,
+		dryRun:           false,
+		authVerified:     githubAuthVerified,
+		assetsConfigured: assetsConfigured,
+		resolvedAssets:   resolvedAssets,
+		progress:         options.Progress,
+	}); err != nil {
 		return meta, err
 	}
 	if options.NoProxy {
@@ -333,7 +413,7 @@ func publish(options PublishOptions, runner publishCommandRunner) (PublishMeta, 
 	} else {
 		publishProgress(options.Progress, "Seeding Go module proxy")
 	}
-	if err := seedPublishProxy(filepath.Dir(modPath), proxy, &meta, runner, options.Progress, options.NoProxy); err != nil {
+	if err := seedPublishProxy(ctx, filepath.Dir(modPath), proxy, &meta, runner, options.Progress, options.NoProxy); err != nil {
 		return meta, err
 	}
 	if options.MajorBranch {
@@ -341,7 +421,15 @@ func publish(options PublishOptions, runner publishCommandRunner) (PublishMeta, 
 	} else {
 		publishProgress(options.Progress, "Skipping moving major branch")
 	}
-	if err := publishMajorBranch(workDir, &meta, gitState, runner, false, options.MajorBranch); err != nil {
+	if err := publishMajorBranch(ctx, workDir, &meta, gitState, runner, false, options.MajorBranch); err != nil {
+		return meta, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return meta, err
+	}
+	meta.PostPublishStatus, err = runPublishHook(ctx, "post-publish", options.PostPublish, workDir, meta, runner, options.Progress)
+	if err != nil {
 		return meta, err
 	}
 

@@ -38,7 +38,7 @@ type publishTestRunner struct {
 	sleepErr error
 }
 
-func (runner *publishTestRunner) Run(_ string, env []string, name string, args ...string) ([]byte, error) {
+func (runner *publishTestRunner) Run(_ context.Context, _ string, env []string, name string, args ...string) ([]byte, error) {
 	runner.t.Helper()
 	call := publishTestCommand{name: name, args: append([]string(nil), args...), env: append([]string(nil), env...)}
 	runner.calls = append(runner.calls, call)
@@ -53,8 +53,8 @@ func (runner *publishTestRunner) Run(_ string, env []string, name string, args .
 	return []byte(expected.out), expected.err
 }
 
-func (runner *publishTestRunner) RunCaptured(dir string, env []string, name string, args ...string) ([]byte, error) {
-	return runner.Run(dir, env, name, args...)
+func (runner *publishTestRunner) RunCaptured(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	return runner.Run(ctx, dir, env, name, args...)
 }
 
 func publishTestEnvironmentsEqual(actual, expected []string) bool {
@@ -88,7 +88,7 @@ func (runner *publishTestRunner) TempDir(_ string) (string, error) {
 	return runner.t.TempDir(), nil
 }
 
-func (runner *publishTestRunner) Sleep(duration time.Duration) error {
+func (runner *publishTestRunner) Sleep(_ context.Context, duration time.Duration) error {
 	runner.sleeps = append(runner.sleeps, duration)
 	return runner.sleepErr
 }
@@ -117,7 +117,7 @@ func TestPublishSuccessStatuses(t *testing.T) {
 		publishTestCommand{name: "go", args: []string{"mod", "download", "-json", "example.com/acme/tool/v2@" + tag}, env: []string{"GOWORK=off", "GOSUMDB=off", "GOPROXY=https://proxy.golang.org"}, out: "{\"Path\":\"example.com/acme/tool/v2\",\"Version\":\"" + tag + "\"}\n"},
 	)
 
-	meta, err := publish(PublishOptions{WorkDir: dir}, runner)
+	meta, err := publish(context.Background(), PublishOptions{WorkDir: dir}, runner)
 	if err != nil {
 		t.Fatalf("Publish returned error: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestPublishNestedModuleUsesCanonicalTag(t *testing.T) {
 	tag := "tools/widget/v1.2.3"
 	runner := preflightRunnerWithRefs(t, root, head, tag, "git@github.com:acme/repo.git", head, head)
 
-	meta, err := publish(PublishOptions{WorkDir: dir, DryRun: true, NoRelease: true, NoProxy: true}, runner)
+	meta, err := publish(context.Background(), PublishOptions{WorkDir: dir, DryRun: true, NoRelease: true, NoProxy: true}, runner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestPublishDryRunStatusesAndNoMutation(t *testing.T) {
 		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "example.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
 	)
 
-	meta, err := publish(PublishOptions{WorkDir: dir, DryRun: true}, runner)
+	meta, err := publish(context.Background(), PublishOptions{WorkDir: dir, DryRun: true}, runner)
 	if err != nil {
 		t.Fatalf("Publish dry run returned error: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestPublishDryRunDisabledSteps(t *testing.T) {
 	runner := preflightRunnerWithRefs(t, dir, head, tag, "git@example.com:acme/tool.git", head, head)
 
 	var progress bytes.Buffer
-	meta, err := publish(PublishOptions{WorkDir: dir, DryRun: true, NoRelease: true, NoProxy: true, Progress: &progress}, runner)
+	meta, err := publish(context.Background(), PublishOptions{WorkDir: dir, DryRun: true, NoRelease: true, NoProxy: true, Progress: &progress}, runner)
 	if err != nil {
 		t.Fatalf("Publish dry run returned error: %v", err)
 	}
@@ -226,11 +226,10 @@ func TestExecPublishCommandRunnerStreamsOutput(t *testing.T) {
 
 	var streamed bytes.Buffer
 	runner := execPublishCommandRunner{
-		ctx:     context.Background(),
 		timeout: 10 * time.Second,
 		output:  io.MultiWriter(&streamed, failingWriter{}),
 	}
-	output, err := runner.Run("", []string{"GOVERSION_OUTPUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerStreamsOutput$")
+	output, err := runner.Run(context.Background(), "", []string{"GOVERSION_OUTPUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerStreamsOutput$")
 	if err != nil {
 		t.Fatalf("helper command failed: %v", err)
 	}
@@ -244,7 +243,7 @@ func TestExecPublishCommandRunnerStreamsOutput(t *testing.T) {
 	}
 
 	streamed.Reset()
-	output, err = runner.RunCaptured("", []string{"GOVERSION_OUTPUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerStreamsOutput$")
+	output, err = runner.RunCaptured(context.Background(), "", []string{"GOVERSION_OUTPUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerStreamsOutput$")
 	if err != nil {
 		t.Fatalf("captured helper command failed: %v", err)
 	}
@@ -259,9 +258,9 @@ func TestExecPublishCommandRunnerTimeout(t *testing.T) {
 		return
 	}
 
-	runner := execPublishCommandRunner{ctx: context.Background(), timeout: 20 * time.Millisecond}
+	runner := execPublishCommandRunner{timeout: 20 * time.Millisecond}
 	started := time.Now()
-	_, err := runner.Run("", []string{"GOVERSION_TIMEOUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerTimeout$")
+	_, err := runner.Run(context.Background(), "", []string{"GOVERSION_TIMEOUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerTimeout$")
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded, got %v", err)
 	}
@@ -293,9 +292,9 @@ func TestExecPublishCommandRunnerBoundsInheritedOutput(t *testing.T) {
 		return
 	}
 
-	runner := execPublishCommandRunner{ctx: context.Background(), timeout: 10 * time.Second}
+	runner := execPublishCommandRunner{timeout: 10 * time.Second}
 	started := time.Now()
-	_, err := runner.Run("", []string{"GOVERSION_WAIT_TEST_CHILD=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerBoundsInheritedOutput$")
+	_, err := runner.Run(context.Background(), "", []string{"GOVERSION_WAIT_TEST_CHILD=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerBoundsInheritedOutput$")
 	if !errors.Is(err, exec.ErrWaitDelay) {
 		t.Fatalf("expected bounded inherited output error, got %v", err)
 	}
@@ -307,9 +306,9 @@ func TestExecPublishCommandRunnerBoundsInheritedOutput(t *testing.T) {
 func TestExecPublishCommandRunnerPreservesParentDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	runner := execPublishCommandRunner{ctx: ctx, timeout: time.Minute}
+	runner := execPublishCommandRunner{timeout: time.Minute}
 
-	_, err := runner.Run("", []string{"GOVERSION_TIMEOUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerTimeout$")
+	_, err := runner.Run(ctx, "", []string{"GOVERSION_TIMEOUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerTimeout$")
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected parent deadline, got %v", err)
 	}
@@ -318,11 +317,26 @@ func TestExecPublishCommandRunnerPreservesParentDeadline(t *testing.T) {
 	}
 }
 
+func TestPublishContextCanceledBeforeStart(t *testing.T) {
+	dir := writePublishFixture(t, "example.com/acme/tool", "1.2.3")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	runner := &publishTestRunner{t: t}
+
+	_, err := publish(ctx, PublishOptions{WorkDir: dir, PrePublish: "echo should-not-run"}, runner)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("ran commands with canceled context: %v", runner.calls)
+	}
+}
+
 func TestPublishRejectsModuleMajorMismatch(t *testing.T) {
 	dir := writePublishFixture(t, "example.com/acme/tool", "2.0.0")
 	runner := &publishTestRunner{t: t}
 
-	_, err := publish(PublishOptions{WorkDir: dir}, runner)
+	_, err := publish(context.Background(), PublishOptions{WorkDir: dir}, runner)
 	if err == nil || !strings.Contains(err.Error(), "does not match module path") {
 		t.Fatalf("expected module major mismatch, got %v", err)
 	}
@@ -337,7 +351,7 @@ func TestPublishRejectsDirtyTree(t *testing.T) {
 		{name: "git", args: []string{"status", "--porcelain"}, out: " M version.go\n"},
 	}}
 
-	_, err := publish(PublishOptions{WorkDir: dir}, runner)
+	_, err := publish(context.Background(), PublishOptions{WorkDir: dir}, runner)
 	if err == nil || !strings.Contains(err.Error(), "worktree is not clean") {
 		t.Fatalf("expected dirty worktree error, got %v", err)
 	}
@@ -357,7 +371,7 @@ func TestPublishRejectsLocalTagMismatch(t *testing.T) {
 		{name: "git", args: []string{"rev-parse", "--verify", "refs/tags/" + tag + "^{commit}"}, out: other + "\n"},
 	}}
 
-	_, err := publish(PublishOptions{WorkDir: dir}, runner)
+	_, err := publish(context.Background(), PublishOptions{WorkDir: dir}, runner)
 	if err == nil || !strings.Contains(err.Error(), "not HEAD") {
 		t.Fatalf("expected local tag mismatch, got %v", err)
 	}

@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
 	goversion "github.com/bcomnes/goversion/v2/pkg"
@@ -13,14 +18,20 @@ import (
 func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	flags := flag.NewFlagSet("goversion publish", flag.ContinueOnError)
 	flags.SetOutput(errorOutput)
+	configPath := flags.String("config", "", "Path to a goversion JSON config file (defaults to .config/goversion.json, goversion.json, or .goversion.json)")
 	versionFile := flags.String("version-file", "./version.go", "Path to the Go file containing the published version")
 	workDir := flags.String("workdir", ".", "Go module working directory")
 	remote := flags.String("remote", "origin", "Git remote to publish to")
 	proxy := flags.String("proxy", "https://proxy.golang.org", "Go module proxy to seed after publishing")
 	timeout := flags.Duration("timeout", 2*time.Minute, "Maximum duration of each external command; use a negative duration to disable")
-	dryRun := flags.Bool("dry", false, "Validate and preview publishing without changing remote state")
+	prePublish := flags.String("pre-publish", "", "Shell command to execute after preflight validation and before pushing Git refs")
+	postPublish := flags.String("post-publish", "", "Shell command to execute after publishing completes")
+	var releaseAssets arrayFlags
+	flags.Var(&releaseAssets, "release-asset", "File path or glob pattern to upload to the GitHub Release. May be repeated.")
+	releaseAssetsDir := flags.String("release-assets-dir", "", "Directory of regular files to upload to the GitHub Release")
+	dryRun := flags.Bool("dry", false, "Validate preconditions and preview publishing without executing hooks or changing remote state")
 	noProxy := flags.Bool("no-proxy", false, "Push and create the GitHub release without seeding a Go module proxy")
-	noRelease := flags.Bool("no-release", false, "Push and seed the Go proxy without creating a GitHub Release")
+	noRelease := flags.Bool("no-release", false, "Push and seed the Go proxy without creating a GitHub Release or uploading assets")
 	majorBranch := flags.Bool("major-branch", false, "Create or advance the moving vN branch after all other publish steps succeed")
 	help := flags.Bool("help", false, "Show publish help and exit")
 	flags.Usage = func() { printPublishUsage(flags.Output(), flags) }
@@ -41,18 +52,42 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 		return 2
 	}
 
-	meta, err := goversion.Publish(goversion.PublishOptions{
-		WorkDir:     *workDir,
-		VersionFile: *versionFile,
-		Remote:      *remote,
-		Proxy:       *proxy,
-		DryRun:      *dryRun,
-		NoProxy:     *noProxy,
-		NoRelease:   *noRelease,
-		MajorBranch: *majorBranch,
-		Timeout:     *timeout,
-		Progress:    errorOutput,
-	})
+	setFlags := visitedFlags(flags)
+	searchDir := "."
+	if setFlags["workdir"] {
+		searchDir = *workDir
+	}
+	cfg, loadedConfigPath, err := loadCLIConfig(searchDir, *configPath, setFlags["config"])
+	if err != nil {
+		fmt.Fprintln(errorOutput, "Error:", err)
+		return 1
+	}
+
+	options := goversion.PublishOptions{
+		WorkDir:          *workDir,
+		VersionFile:      *versionFile,
+		Remote:           *remote,
+		Proxy:            *proxy,
+		DryRun:           *dryRun,
+		NoProxy:          *noProxy,
+		NoRelease:        *noRelease,
+		MajorBranch:      *majorBranch,
+		PrePublish:       *prePublish,
+		PostPublish:      *postPublish,
+		ReleaseAssets:    releaseAssets,
+		ReleaseAssetsDir: *releaseAssetsDir,
+		Timeout:          *timeout,
+		Progress:         errorOutput,
+	}
+	if err := applyPublishConfig(&options, cfg, loadedConfigPath, setFlags); err != nil {
+		fmt.Fprintln(errorOutput, "Error:", err)
+		return 1
+	}
+
+	assetsConfigured := len(options.ReleaseAssets) > 0 || strings.TrimSpace(options.ReleaseAssetsDir) != ""
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	meta, err := goversion.PublishContext(ctx, options)
 	if err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
 		return 1
@@ -61,7 +96,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 		fmt.Fprintln(errorOutput, "Warning:", warning)
 	}
 
-	if *dryRun {
+	if options.DryRun {
 		fmt.Fprintln(output, "Publish dry run successful; no remote state was changed.")
 	} else {
 		fmt.Fprintln(output, "Go module published successfully!")
@@ -71,12 +106,62 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	fmt.Fprintf(output, "Tag:     %s\n", meta.Tag)
 	fmt.Fprintf(output, "Commit:  %s\n", meta.HeadCommit)
 	fmt.Fprintf(output, "Remote:  %s\n", meta.Remote)
+	printHookStep(output, "Pre", meta.PrePublishStatus, options.PrePublish)
 	printPublishStep(output, "Branch", meta.BranchStatus, "publish branch", "published", "already current")
 	printPublishStep(output, "Tag", meta.TagStatus, "publish tag", "published", "already current")
 	printReleaseStep(output, meta)
-	printProxyStep(output, meta, *proxy)
+	printReleaseAssetsStep(output, meta, assetsConfigured)
+	printProxyStep(output, meta, options.Proxy)
 	printPublishStep(output, "Major", meta.MajorBranchStatus, "publish "+meta.MajorBranch, "published "+meta.MajorBranch, meta.MajorBranch+" already current")
+	printHookStep(output, "Post", meta.PostPublishStatus, options.PostPublish)
 	return 0
+}
+
+// applyPublishConfig fills unset publish CLI options from a loaded repository config.
+func applyPublishConfig(options *goversion.PublishOptions, cfg goversion.Config, configPath string, setFlags map[string]bool) error {
+	if !setFlags["workdir"] && cfg.WorkDir != "" {
+		options.WorkDir = resolveConfigWorkDir(configPath, cfg.WorkDir)
+	}
+	if !setFlags["version-file"] && cfg.VersionFile != "" {
+		options.VersionFile = cfg.VersionFile
+	}
+	if !setFlags["remote"] && cfg.Publish.Remote != "" {
+		options.Remote = cfg.Publish.Remote
+	}
+	if !setFlags["proxy"] && cfg.Publish.Proxy != "" {
+		options.Proxy = cfg.Publish.Proxy
+	}
+	if !setFlags["timeout"] && strings.TrimSpace(cfg.Publish.Timeout) != "" {
+		parsedTimeout, err := time.ParseDuration(cfg.Publish.Timeout)
+		if err != nil {
+			return err
+		}
+		options.Timeout = parsedTimeout
+	}
+	if !setFlags["no-proxy"] && cfg.Publish.NoProxy != nil {
+		options.NoProxy = *cfg.Publish.NoProxy
+	}
+	if !setFlags["no-release"] && cfg.Publish.NoRelease != nil {
+		options.NoRelease = *cfg.Publish.NoRelease
+	}
+	if !setFlags["major-branch"] && cfg.Publish.MajorBranch != nil {
+		options.MajorBranch = *cfg.Publish.MajorBranch
+	}
+	if !setFlags["pre-publish"] && cfg.Publish.PrePublish != "" {
+		options.PrePublish = cfg.Publish.PrePublish
+	}
+	if !setFlags["post-publish"] && cfg.Publish.PostPublish != "" {
+		options.PostPublish = cfg.Publish.PostPublish
+	}
+	if setFlags["release-asset"] {
+		options.ReleaseAssets = normalizeRepeatableFlag(options.ReleaseAssets)
+	} else if len(cfg.Publish.ReleaseAssets) > 0 {
+		options.ReleaseAssets = append([]string(nil), cfg.Publish.ReleaseAssets...)
+	}
+	if !setFlags["release-assets-dir"] && cfg.Publish.ReleaseAssetsDir != "" {
+		options.ReleaseAssetsDir = cfg.Publish.ReleaseAssetsDir
+	}
+	return nil
 }
 
 // printPublishStep formats the status of a Git publication step.
@@ -128,14 +213,67 @@ func printProxyStep(output io.Writer, meta goversion.PublishMeta, proxy string) 
 	}
 }
 
+// printHookStep reports the status of a configured pre-publish or post-publish hook.
+func printHookStep(output io.Writer, label string, status goversion.PublishStepStatus, command string) {
+	if status == goversion.PublishStepSkipped {
+		return
+	}
+	detail := string(status)
+	switch status {
+	case goversion.PublishStepPlanned:
+		detail = "would run " + strings.TrimSpace(command)
+	case goversion.PublishStepCompleted:
+		detail = "completed"
+	}
+	fmt.Fprintf(output, "%-8s %s\n", label+":", detail)
+}
+
+// printReleaseAssetsStep reports planned, uploaded, or skipped release assets when configured.
+func printReleaseAssetsStep(output io.Writer, meta goversion.PublishMeta, configured bool) {
+	if !configured {
+		return
+	}
+	switch meta.ReleaseAssetsStatus {
+	case goversion.PublishStepPlanned:
+		if len(meta.ReleaseAssets) == 0 {
+			fmt.Fprintf(output, "%-8s %s\n", "Assets:", "would upload matching assets")
+			return
+		}
+		fmt.Fprintf(output, "%-8s would upload %d %s\n", "Assets:", len(meta.ReleaseAssets), pluralizeAsset(len(meta.ReleaseAssets)))
+		for _, asset := range meta.ReleaseAssets {
+			fmt.Fprintf(output, "  %s\n", asset)
+		}
+	case goversion.PublishStepCompleted:
+		fmt.Fprintf(output, "%-8s uploaded %d %s\n", "Assets:", len(meta.ReleaseAssets), pluralizeAsset(len(meta.ReleaseAssets)))
+		for _, asset := range meta.ReleaseAssets {
+			fmt.Fprintf(output, "  %s\n", asset)
+		}
+	case goversion.PublishStepSkipped:
+		fmt.Fprintf(output, "%-8s %s\n", "Assets:", "skipped")
+	default:
+		fmt.Fprintf(output, "%-8s %s\n", "Assets:", string(meta.ReleaseAssetsStatus))
+	}
+}
+
+// pluralizeAsset returns "asset" or "assets" based on count.
+func pluralizeAsset(count int) string {
+	if count == 1 {
+		return "asset"
+	}
+	return "assets"
+}
+
 // printPublishUsage writes help for the publish subcommand.
 func printPublishUsage(output io.Writer, flags *flag.FlagSet) {
 	fmt.Fprintln(output, `Usage:
   goversion publish [options]
 
 Publishes an existing goversion commit and tag as a Go module.
-The command atomically publishes incomplete Git refs, creates or reuses a GitHub Release through gh when available, and seeds the Go module proxy.
-With -major-branch, it then creates or advances the moving vN branch used by GitHub Actions.
+The command validates local and remote preconditions, optionally runs -pre-publish, atomically publishes incomplete Git refs, creates or reuses a GitHub Release through gh when available, optionally uploads release assets, seeds the Go module proxy, and optionally runs -post-publish.
+With -major-branch, it creates or advances the moving vN branch used by GitHub Actions after the release and proxy steps succeed.
+
+With -dry, goversion publish acts as a fail-early preflight check: it exits non-zero on any local or remote precondition failure without executing hooks or mutating remote state.
+Hook commands receive GOVERSION_VERSION, GOVERSION_TAG, GOVERSION_COMMIT, GOVERSION_BRANCH, GOVERSION_MODULE_PATH, and GOVERSION_DRY_RUN.
 
 Run goversion <version-bump>, validate the local release, then run goversion publish.
 

@@ -40,7 +40,7 @@ type proxyDownloadOrigin struct {
 }
 
 // seedPublishProxy verifies the release through an isolated cache backed only by proxy.
-func seedPublishProxy(moduleDir, proxy string, meta *PublishMeta, runner publishCommandRunner, progress io.Writer, disabled bool) error {
+func seedPublishProxy(ctx context.Context, moduleDir, proxy string, meta *PublishMeta, runner publishCommandRunner, progress io.Writer, disabled bool) error {
 	if disabled {
 		meta.ProxyStatus = PublishStepSkipped
 		return nil
@@ -58,7 +58,7 @@ func seedPublishProxy(moduleDir, proxy string, meta *PublishMeta, runner publish
 	env := []string{"GOWORK=off", "GOSUMDB=off", "GOPROXY=" + proxy, "GOMODCACHE=" + moduleCache}
 	for attempt := 1; ; attempt++ {
 		publishProgress(progress, fmt.Sprintf("Go module proxy attempt %d/%d", attempt, maxAttempts))
-		output, commandErr := runner.RunCaptured(moduleDir, env, "go", args...)
+		output, commandErr := runner.RunCaptured(ctx, moduleDir, env, "go", args...)
 		download, attemptErr := validateProxyDownload(output, commandErr, meta, args)
 		if attemptErr == nil {
 			printProxyDownload(progress, download)
@@ -68,7 +68,7 @@ func seedPublishProxy(moduleDir, proxy string, meta *PublishMeta, runner publish
 		if attempt >= maxAttempts || !retryableProxyFailure(output, attemptErr) {
 			return attemptErr
 		}
-		if err := waitToRetryProxy(runner, progress, attempt, maxAttempts); err != nil {
+		if err := waitToRetryProxy(ctx, runner, progress, attempt, maxAttempts); err != nil {
 			return fmt.Errorf("wait to retry Go module proxy: %w", err)
 		}
 	}
@@ -105,10 +105,10 @@ func printProxyDownload(output io.Writer, download proxyDownloadResponse) {
 }
 
 // waitToRetryProxy reports and applies the backoff for a transient proxy failure.
-func waitToRetryProxy(runner publishCommandRunner, progress io.Writer, attempt, maxAttempts int) error {
+func waitToRetryProxy(ctx context.Context, runner publishCommandRunner, progress io.Writer, attempt, maxAttempts int) error {
 	delay := time.Duration(attempt) * time.Second
 	publishProgress(progress, fmt.Sprintf("Go module proxy attempt %d/%d failed transiently; retrying in %s", attempt, maxAttempts, delay))
-	return runner.Sleep(delay)
+	return runner.Sleep(ctx, delay)
 }
 
 // retryableProxyFailure identifies transient HTTP and network failures safe to retry.
