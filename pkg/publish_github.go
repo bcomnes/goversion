@@ -29,13 +29,13 @@ type githubReleaseOptions struct {
 }
 
 // preflightGitHubReleaseAuth verifies that gh is installed and authenticated for remoteURL.
-// It is used to fail early before running expensive pre-publish builds when release assets are configured.
+// It is used to fail early before expensive builds when GitHub release operations are required.
 func preflightGitHubReleaseAuth(ctx context.Context, workDir, remoteURL string, runner publishCommandRunner) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if _, err := runner.LookPath("gh"); err != nil {
-		return errors.New("release assets are configured, but gh was not found; install GitHub CLI and run gh auth login, or disable GitHub Release creation to skip asset uploads")
+		return errors.New("gh was not found and is required for this release operation; install GitHub CLI and run gh auth login")
 	}
 	authArgs := []string{"auth", "status"}
 	if host := gitRemoteHost(remoteURL); host != "" {
@@ -46,7 +46,7 @@ func preflightGitHubReleaseAuth(ctx context.Context, workDir, remoteURL string, 
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
 		}
-		return publishCommandError("check GitHub authentication (required when release assets are configured; run gh auth login or disable GitHub Release creation)", authOutput, err, "gh", authArgs...)
+		return publishCommandError("check GitHub authentication (required for this release operation; run gh auth login)", authOutput, err, "gh", authArgs...)
 	}
 	return nil
 }
@@ -103,7 +103,7 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 	}
 
 	repoArgs := []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}
-	repoOutput, err := runner.Run(ctx, workDir, nil, "gh", repoArgs...)
+	repoOutput, err := runner.RunStdout(ctx, workDir, nil, "gh", repoArgs...)
 	if err != nil {
 		return publishCommandError("resolve GitHub repository for remote", repoOutput, err, "gh", repoArgs...)
 	}
@@ -116,7 +116,7 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 	}
 
 	viewArgs := []string{"release", "view", meta.Tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}
-	viewOutput, viewErr := runner.Run(ctx, workDir, nil, "gh", viewArgs...)
+	viewOutput, viewErr := runner.RunStdout(ctx, workDir, nil, "gh", viewArgs...)
 	if viewErr == nil {
 		return reuseGitHubRelease(ctx, workDir, repo, meta, runner, opts, viewOutput)
 	}
@@ -135,12 +135,10 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 	if semver.Prerelease(meta.Version) != "" {
 		createArgs = append(createArgs, "--prerelease")
 	}
-	createOutput, err := runner.Run(ctx, workDir, nil, "gh", createArgs...)
+	createOutput, err := runner.RunStdout(ctx, workDir, nil, "gh", createArgs...)
 	if err == nil {
-		if opts.stage {
-			if err := recordReleaseURL(meta, createOutput); err != nil {
-				return err
-			}
+		if err := recordReleaseURL(meta, createOutput); err != nil {
+			return err
 		}
 		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
 			return err
@@ -149,7 +147,7 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 		return nil
 	}
 	if strings.Contains(strings.ToLower(string(createOutput)), "already exists") {
-		viewOutput, viewErr = runner.Run(ctx, workDir, nil, "gh", viewArgs...)
+		viewOutput, viewErr = runner.RunStdout(ctx, workDir, nil, "gh", viewArgs...)
 		if viewErr == nil {
 			return reuseGitHubRelease(ctx, workDir, repo, meta, runner, opts, viewOutput)
 		}
@@ -180,7 +178,9 @@ func reuseGitHubRelease(ctx context.Context, workDir, repo string, meta *Publish
 	if opts.finalize {
 		uploaded := make(map[string]bool, len(release.Assets))
 		for _, asset := range release.Assets {
-			uploaded[asset.Name] = asset.State == "uploaded"
+			if asset.State == "uploaded" {
+				uploaded[asset.Name] = true
+			}
 		}
 		for _, name := range opts.expectedAssets {
 			if !uploaded[name] {
@@ -198,19 +198,37 @@ func reuseGitHubRelease(ctx context.Context, workDir, repo string, meta *Publish
 				meta.ReleaseStatus = PublishStepPending
 				return err
 			}
+			meta.ReleaseStatus = PublishStepCompleted
 		}
 		return nil
 	}
-	if !opts.dryRun && release.IsDraft {
+	if release.IsDraft && !opts.stage {
+		if opts.dryRun {
+			meta.ReleaseStatus = PublishStepPlanned
+			return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
+		}
 		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
 			return err
 		}
-	} else if !opts.dryRun && release.IsImmutable && opts.assetsConfigured {
-		if err := verifyImmutableReleaseAssets(ctx, workDir, release.Assets, opts.resolvedAssets); err != nil {
+		meta.ReleaseStatus = PublishStepCompleted
+		return nil
+	}
+	if release.IsImmutable && !release.IsDraft && opts.assetsConfigured {
+		assets := opts.resolvedAssets
+		if opts.dryRun {
+			var warnings []string
+			var err error
+			assets, warnings, err = resolvePublishReleaseAssets(workDir, opts.assetPatterns, opts.assetsDir, true)
+			if err != nil {
+				return err
+			}
+			meta.Warnings = append(meta.Warnings, warnings...)
+		}
+		if err := verifyImmutableReleaseAssets(ctx, workDir, release.Assets, assets); err != nil {
 			return fmt.Errorf("immutable GitHub release %s cannot be updated: %w", meta.Tag, err)
 		}
-		meta.ReleaseAssets = append([]string(nil), opts.resolvedAssets...)
-		meta.ReleaseAssetsStatus = PublishStepCompleted
+		meta.ReleaseAssets = append([]string(nil), assets...)
+		meta.ReleaseAssetsStatus = PublishStepReused
 	} else if err := finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts); err != nil {
 		return err
 	}
@@ -233,7 +251,7 @@ func finishGitHubDraft(ctx context.Context, workDir, repo string, meta *PublishM
 func publishGitHubDraft(ctx context.Context, workDir, repo string, meta *PublishMeta, runner publishCommandRunner, progress io.Writer) error {
 	publishProgress(progress, "Publishing GitHub Release draft")
 	args := []string{"release", "edit", meta.Tag, "--repo", repo, "--draft=false", "--verify-tag"}
-	output, err := runner.Run(ctx, workDir, nil, "gh", args...)
+	output, err := runner.RunStdout(ctx, workDir, nil, "gh", args...)
 	if err != nil {
 		return publishCommandError("publish GitHub release draft", output, err, "gh", args...)
 	}
@@ -313,10 +331,11 @@ func uploadGitHubReleaseAssets(ctx context.Context, workDir, repo string, assets
 
 // recordReleaseURL stores and validates a URL returned by a gh release command.
 func recordReleaseURL(meta *PublishMeta, output []byte) error {
-	meta.ReleaseURL = strings.TrimSpace(string(output))
-	if meta.ReleaseURL == "" {
+	releaseURL := strings.TrimSpace(string(output))
+	if releaseURL == "" {
 		return errors.New("gh release command returned an empty release URL")
 	}
+	meta.ReleaseURL = releaseURL
 	return nil
 }
 

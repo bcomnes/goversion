@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -238,7 +239,7 @@ func TestResumeGitHubDraft(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "upload GitHub release assets") || meta.ReleaseStatus != PublishStepPending {
 				t.Fatalf("failed upload must not publish: meta=%+v err=%v", meta, err)
 			}
-		} else if err != nil || meta.ReleaseStatus != PublishStepReused || meta.ReleaseAssetsStatus != PublishStepCompleted {
+		} else if err != nil || meta.ReleaseStatus != PublishStepCompleted || meta.ReleaseAssetsStatus != PublishStepCompleted {
 			t.Fatalf("draft retry did not publish: meta=%+v err=%v", meta, err)
 		}
 	}
@@ -253,24 +254,26 @@ func TestReuseImmutableGitHubRelease(t *testing.T) {
 		{"different", `[{"name":"app.tar.gz","digest":"sha256:other","state":"uploaded"}]`, "does not match"},
 		{"missing", `[]`, "missing"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "app.tar.gz"), []byte("abc"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			runner := &publishTestRunner{t: t}
-			meta := PublishMeta{Tag: "v1.2.3"}
-			opts := githubReleaseOptions{assetsConfigured: true, resolvedAssets: []string{"app.tar.gz"}}
-			err := reuseGitHubRelease(context.Background(), dir, "github.com/acme/tool", &meta, runner, opts, []byte(`{"isImmutable":true,"url":"`+releaseURL+`","assets":`+test.assets+`}`))
-			runner.done()
-			if test.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), test.wantError) {
-					t.Fatalf("expected %q, got %v", test.wantError, err)
+		for _, dry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dry=%t", test.name, dry), func(t *testing.T) {
+				dir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(dir, "app.tar.gz"), []byte("abc"), 0600); err != nil {
+					t.Fatal(err)
 				}
-			} else if err != nil || meta.ReleaseStatus != PublishStepReused || meta.ReleaseAssetsStatus != PublishStepCompleted {
-				t.Fatalf("matching immutable release was not reused: meta=%+v err=%v", meta, err)
-			}
-		})
+				runner := &publishTestRunner{t: t}
+				meta := PublishMeta{Tag: "v1.2.3"}
+				opts := githubReleaseOptions{dryRun: dry, assetPatterns: []string{"app.tar.gz"}, assetsConfigured: true, resolvedAssets: []string{"app.tar.gz"}}
+				err := reuseGitHubRelease(context.Background(), dir, "github.com/acme/tool", &meta, runner, opts, []byte(`{"isImmutable":true,"url":"`+releaseURL+`","assets":`+test.assets+`}`))
+				runner.done()
+				if test.wantError != "" {
+					if err == nil || !strings.Contains(err.Error(), test.wantError) {
+						t.Fatalf("expected %q, got %v", test.wantError, err)
+					}
+				} else if err != nil || meta.ReleaseStatus != PublishStepReused || meta.ReleaseAssetsStatus != PublishStepReused {
+					t.Fatalf("matching immutable release was not reused: meta=%+v err=%v", meta, err)
+				}
+			})
+		}
 	}
 }
 
@@ -278,7 +281,7 @@ func TestGitHubStagingAndFinalization(t *testing.T) {
 	const tag = "v1.2.3"
 	const repo = "github.com/acme/tool"
 	const releaseURL = "https://github.com/acme/tool/releases/tag/" + tag
-	const draft = `{"url":"` + releaseURL + `","isDraft":true,"assets":[{"name":"linux.tar.gz","state":"uploaded"},{"name":"mac.tar.gz","state":"starter"}]}`
+	const draft = `{"url":"` + releaseURL + `","isDraft":true,"assets":[{"name":"linux.tar.gz","state":"uploaded"},{"name":"mac.tar.gz","state":"starter"},{"name":"linux.tar.gz","state":"starter"}]}`
 	for _, test := range []struct {
 		name      string
 		opts      githubReleaseOptions
@@ -305,6 +308,46 @@ func TestGitHubStagingAndFinalization(t *testing.T) {
 				}
 			} else if err != nil {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestGitHubReleasePartialFailureAndModeGuards(t *testing.T) {
+	const tag = "v1.2.3"
+	const remote = "git@github.com:acme/tool.git"
+	const repo = "github.com/acme/tool"
+	const draftURL = "https://github.com/acme/tool/releases/tag/draft"
+	for _, test := range []struct {
+		name, wantError, wantURL string
+		opts                     githubReleaseOptions
+		published                bool
+	}{
+		{name: "upload failure retains draft URL", wantError: "upload GitHub release assets", wantURL: draftURL, opts: githubReleaseOptions{assetsConfigured: true, resolvedAssets: []string{"tool.tar.gz"}}},
+		{name: "finalize needs a release", wantError: "no GitHub release exists", opts: githubReleaseOptions{finalize: true}},
+		{name: "stage refuses published release", wantError: "already published", published: true, wantURL: draftURL, opts: githubReleaseOptions{stage: true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			test.opts.authVerified = true
+			view := publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: "release not found", err: errors.New("not found")}
+			if test.published {
+				view.out, view.err = `{"url":"`+draftURL+`"}`, nil
+			}
+			commands := []publishTestCommand{
+				{name: "gh", args: []string{"repo", "view", remote, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool"}, view,
+			}
+			if test.opts.assetsConfigured {
+				commands = append(commands,
+					publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", repo, "--draft"}, out: draftURL},
+					publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", repo, "--clobber", "--", "tool.tar.gz"}, err: errors.New("upload failed")},
+				)
+			}
+			runner := &publishTestRunner{t: t, commands: commands}
+			meta := PublishMeta{Tag: tag, Version: tag}
+			err := publishGitHubRelease(context.Background(), t.TempDir(), remote, &meta, runner, test.opts)
+			runner.done()
+			if err == nil || !strings.Contains(err.Error(), test.wantError) || meta.ReleaseURL != test.wantURL {
+				t.Fatalf("want error %q and URL %q: meta=%+v err=%v", test.wantError, test.wantURL, meta, err)
 			}
 		})
 	}

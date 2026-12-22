@@ -383,6 +383,9 @@ As with standard publishing, explicit `-tag` cannot be combined with `-major-bra
 | `-tag v1.2.3` | Publish an exact local tag without pushing the checkout branch. |
 | `-remote upstream` | Push to a different Git remote. |
 | `-proxy https://proxy.golang.org` | Select the Go module proxy. |
+| `-stage-release` | Upload assets to a draft and defer release publication and downstream steps. |
+| `-finalize-release` | Check the expected assets and publish an existing draft without pushing source refs, building, or uploading. |
+| `-expected-release-asset name` | Repeatable exact name of an uploaded asset required for finalization. |
 | `-no-release` | Skip the GitHub Release and release asset uploads. |
 | `-no-proxy` | Skip proxy access, for example for a private module. |
 | `-timeout 5m` | Change the two-minute per-command timeout; `-timeout=-1s` disables it. |

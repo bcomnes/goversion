@@ -124,7 +124,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	printHookStep(output, "Pre", meta.PrePublishStatus, options.PrePublish)
 	printPublishStep(output, "Branch", meta.BranchStatus, "publish branch", "published", "already current")
 	printPublishStep(output, "Tag", meta.TagStatus, "publish tag", "published", "already current")
-	printReleaseStep(output, meta)
+	printReleaseStep(output, meta, options.StageRelease)
 	printReleaseAssetsStep(output, meta, assetsConfigured)
 	printProxyStep(output, meta, options.Proxy)
 	printPublishStep(output, "Major", meta.MajorBranchStatus, "publish "+meta.MajorBranch, "published "+meta.MajorBranch, meta.MajorBranch+" already current")
@@ -196,15 +196,26 @@ func printPublishStep(output io.Writer, label string, status goversion.PublishSt
 }
 
 // printReleaseStep reports whether the GitHub Release was planned, created, reused, or skipped.
-func printReleaseStep(output io.Writer, meta goversion.PublishMeta) {
+func printReleaseStep(output io.Writer, meta goversion.PublishMeta, staging bool) {
 	detail := string(meta.ReleaseStatus)
 	switch meta.ReleaseStatus {
 	case goversion.PublishStepPlanned:
-		detail = "would create through gh"
+		detail = "would publish through gh"
+		if staging {
+			detail = "would create a draft through gh"
+		} else if meta.ReleaseURL != "" {
+			detail = "would publish draft at " + meta.ReleaseURL
+		}
 	case goversion.PublishStepCompleted:
-		detail = "created at " + meta.ReleaseURL
+		detail = "published at " + meta.ReleaseURL
+		if staging {
+			detail = "draft created at " + meta.ReleaseURL
+		}
 	case goversion.PublishStepReused:
 		detail = "already exists at " + meta.ReleaseURL
+		if staging {
+			detail = "reused draft at " + meta.ReleaseURL
+		}
 	case goversion.PublishStepSkipped:
 		detail = "skipped"
 	}
@@ -261,8 +272,16 @@ func printReleaseAssetsStep(output io.Writer, meta goversion.PublishMeta, config
 		for _, asset := range meta.ReleaseAssets {
 			fmt.Fprintf(output, "  %s\n", asset)
 		}
-	case goversion.PublishStepCompleted:
-		fmt.Fprintf(output, "%-8s uploaded %d %s\n", "Assets:", len(meta.ReleaseAssets), pluralizeAsset(len(meta.ReleaseAssets)))
+	case goversion.PublishStepCompleted, goversion.PublishStepReused:
+		action := "uploaded"
+		if meta.ReleaseAssetsStatus == goversion.PublishStepReused {
+			action = "verified"
+			if len(meta.ReleaseAssets) == 0 {
+				fmt.Fprintf(output, "%-8s no local files to verify; immutable assets cannot be replaced\n", "Assets:")
+				return
+			}
+		}
+		fmt.Fprintf(output, "%-8s %s %d %s\n", "Assets:", action, len(meta.ReleaseAssets), pluralizeAsset(len(meta.ReleaseAssets)))
 		for _, asset := range meta.ReleaseAssets {
 			fmt.Fprintf(output, "  %s\n", asset)
 		}

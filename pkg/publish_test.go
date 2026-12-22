@@ -53,6 +53,10 @@ func (runner *publishTestRunner) Run(_ context.Context, _ string, env []string, 
 	return []byte(expected.out), expected.err
 }
 
+func (runner *publishTestRunner) RunStdout(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	return runner.Run(ctx, dir, env, name, args...)
+}
+
 func (runner *publishTestRunner) RunCaptured(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
 	return runner.Run(ctx, dir, env, name, args...)
 }
@@ -251,6 +255,11 @@ func TestExecPublishCommandRunnerStreamsOutput(t *testing.T) {
 	if streamed.Len() != 0 || !strings.Contains(string(output), "child stdout") {
 		t.Fatalf("captured command output was streamed=%q or not returned=%q", streamed.String(), output)
 	}
+	output, err = runner.RunStdout(context.Background(), "", []string{"GOVERSION_OUTPUT_TEST_HELPER=1"}, os.Args[0], "-test.run=^TestExecPublishCommandRunnerStreamsOutput$")
+	if err != nil || streamed.Len() != 0 || !strings.Contains(string(output), "child stdout") || strings.Contains(string(output), "child stderr") {
+		t.Fatalf("stdout capture: streamed=%q output=%q err=%v", streamed.String(), output, err)
+	}
+
 }
 
 func TestExecPublishCommandRunnerTimeout(t *testing.T) {
@@ -484,6 +493,56 @@ func TestFinalizeReleaseDoesNotPublishSourceRefs(t *testing.T) {
 			}
 		} else if err != nil || meta.BranchStatus != PublishStepSkipped || meta.PrePublishStatus != PublishStepSkipped || meta.ReleaseAssetsStatus != PublishStepSkipped {
 			t.Fatalf("finalize should skip refs, build, and upload: meta=%+v err=%v", meta, err)
+		}
+	}
+}
+
+func TestPublishStageDefersFinalization(t *testing.T) {
+	const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const tag = "v1.2.3"
+	const remote = "git@github.com:acme/tool.git"
+	const repo = "github.com/acme/tool"
+	const releaseURL = "https://github.com/acme/tool/releases/tag/" + tag
+	for _, dry := range []bool{false, true} {
+		dir := writePublishFixture(t, "github.com/acme/tool", "1.2.3")
+		runner := preflightRunnerWithRefs(t, dir, head, tag, remote, head, head)
+		runner.commands = append(runner.commands, publishTestCommand{name: "gh", args: []string{"auth", "status", "--hostname", "github.com"}})
+		if !dry {
+			runner.commands = append(runner.commands, remoteTagCommand(tag, head), remoteBranchCommand(head))
+		}
+		runner.commands = append(runner.commands,
+			publishTestCommand{name: "gh", args: []string{"repo", "view", remote, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool"},
+			publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", repo, "--json", "url,isDraft,isImmutable,assets"}, out: "release not found", err: errors.New("not found")},
+		)
+		want := PublishStepPlanned
+		if !dry {
+			want = PublishStepCompleted
+			runner.commands = append(runner.commands, publishTestCommand{name: "gh", args: []string{"release", "create", tag, "--verify-tag", "--generate-notes", "--title", tag, "--repo", repo, "--draft"}, out: releaseURL})
+		}
+		meta, err := publish(context.Background(), PublishOptions{WorkDir: dir, StageRelease: true, DryRun: dry, MajorBranch: true, PostPublish: "must not run"}, runner)
+		runner.done()
+		if err != nil || meta.ReleaseStatus != want || meta.ProxyStatus != PublishStepSkipped || meta.MajorBranchStatus != PublishStepSkipped || meta.PostPublishStatus != PublishStepSkipped {
+			t.Fatalf("stage dry=%t: meta=%+v err=%v", dry, meta, err)
+		}
+	}
+}
+
+func TestSplitPublishOptionValidation(t *testing.T) {
+	for _, test := range []struct {
+		opts PublishOptions
+		want string
+	}{
+		{PublishOptions{StageRelease: true, FinalizeRelease: true}, "mutually exclusive"},
+		{PublishOptions{StageRelease: true, NoRelease: true}, "mutually exclusive"},
+		{PublishOptions{FinalizeRelease: true}, "at least one expected-release-asset"},
+		{PublishOptions{ExpectedReleaseAssets: []string{"tool.tar.gz"}}, "requires finalize-release"},
+		{PublishOptions{FinalizeRelease: true, ExpectedReleaseAssets: []string{" tool.tar.gz "}}, "exact file name"},
+		{PublishOptions{StageRelease: true, Tag: "v1.2.3", MajorBranch: true}, "tagged publishing cannot be combined"},
+	} {
+		test.opts.WorkDir = t.TempDir()
+		_, err := publish(context.Background(), test.opts, &publishTestRunner{t: t})
+		if err == nil || !strings.Contains(err.Error(), test.want) {
+			t.Fatalf("expected %q, got %v", test.want, err)
 		}
 	}
 }

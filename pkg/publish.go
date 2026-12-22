@@ -140,6 +140,7 @@ type PublishMeta struct {
 type publishCommandRunner interface {
 	Run(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
 	RunCaptured(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
+	RunStdout(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error)
 	LookPath(name string) (string, error)
 	TempDir(pattern string) (string, error)
 	Sleep(ctx context.Context, duration time.Duration) error
@@ -166,16 +167,21 @@ func (output *publishCommandOutput) Write(data []byte) (int, error) {
 
 // Run executes a command while streaming and capturing its combined output.
 func (runner execPublishCommandRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
-	return runner.run(ctx, dir, env, runner.output, name, args...)
+	return runner.run(ctx, dir, env, runner.output, false, name, args...)
 }
 
 // RunCaptured executes a command without streaming its captured output.
 func (runner execPublishCommandRunner) RunCaptured(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
-	return runner.run(ctx, dir, env, nil, name, args...)
+	return runner.run(ctx, dir, env, nil, false, name, args...)
+}
+
+// RunStdout captures machine-readable stdout separately and includes stderr on failure.
+func (runner execPublishCommandRunner) RunStdout(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	return runner.run(ctx, dir, env, nil, true, name, args...)
 }
 
 // run applies the configured cancellation, timeout, environment, and output handling.
-func (runner execPublishCommandRunner) run(parent context.Context, dir string, env []string, streamed io.Writer, name string, args ...string) ([]byte, error) {
+func (runner execPublishCommandRunner) run(parent context.Context, dir string, env []string, streamed io.Writer, separateStderr bool, name string, args ...string) ([]byte, error) {
 	if parent == nil {
 		parent = context.Background()
 	}
@@ -192,8 +198,16 @@ func (runner execPublishCommandRunner) run(parent context.Context, dir string, e
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdout = &output
 	cmd.Stderr = &output
+	var stderr bytes.Buffer
+	if separateStderr {
+		cmd.Stderr = &stderr
+	}
 	cmd.WaitDelay = publishCommandWaitDelay
 	err := cmd.Run()
+	if err != nil && stderr.Len() > 0 {
+		output.captured.WriteByte('\n')
+		output.captured.Write(stderr.Bytes())
+	}
 	if parentErr := parent.Err(); parentErr != nil {
 		return output.captured.Bytes(), parentErr
 	}
@@ -237,13 +251,16 @@ func (execPublishCommandRunner) Sleep(ctx context.Context, duration time.Duratio
 // With DryRun enabled, Publish validates preconditions without executing hooks
 // or mutating remote state.
 //
-// When publishing, Publish optionally runs PrePublish, pushes only incomplete
-// Git refs, creates or reuses a GitHub Release through gh, optionally uploads
-// release assets with --clobber, seeds the configured Go module proxy, optionally
-// updates the moving major branch, and optionally runs PostPublish. Missing or
-// unauthenticated gh support produces a warning and skips the GitHub Release and
-// asset upload. Retrying Publish after a failure reuses completed Git refs and an
-// existing GitHub Release before continuing.
+// By default, Publish runs PrePublish, pushes incomplete Git refs, uploads
+// configured assets to a GitHub draft, and publishes the draft before seeding
+// the proxy, updating a moving major branch, and running PostPublish. It reuses
+// existing releases and verifies configured assets on immutable releases.
+// Missing gh or authentication is fatal only when assets or split publishing
+// require GitHub; otherwise it warns and skips the release.
+//
+// StageRelease leaves a draft and defers the downstream steps. FinalizeRelease
+// requires an existing remote tag and checks ExpectedReleaseAssets before
+// publishing the draft, without pushing source refs, building, or uploading.
 func Publish(options PublishOptions) (PublishMeta, error) {
 	return PublishContext(context.Background(), options)
 }
@@ -315,13 +332,13 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		return meta, errors.New("expected-release-asset requires finalize-release")
 	}
 	for _, name := range options.ExpectedReleaseAssets {
-		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+		if name == "" || strings.TrimSpace(name) != name || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
 			return meta, fmt.Errorf("expected release asset must be an exact file name: %q", name)
 		}
 	}
 
 	updateMajor := options.MajorBranch && !options.StageRelease
-	if options.Tag != "" && updateMajor {
+	if options.Tag != "" && options.MajorBranch {
 		return meta, errors.New("tagged publishing cannot be combined with major branch publishing")
 	}
 
