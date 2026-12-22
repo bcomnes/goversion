@@ -63,6 +63,12 @@ type PublishOptions struct {
 	NoProxy bool
 	// NoRelease skips GitHub Release creation and release asset uploads.
 	NoRelease bool
+	// StageRelease leaves the release as a draft and defers downstream publication steps.
+	StageRelease bool
+	// FinalizeRelease publishes an existing draft without running pre-publish or uploading assets.
+	FinalizeRelease bool
+	// ExpectedReleaseAssets lists exact uploaded asset names required for finalization.
+	ExpectedReleaseAssets []string
 	// MajorBranch publishes a moving vN branch for GitHub Action consumers.
 	MajorBranch bool
 	// PrePublish is an optional shell command run after preflight validation and before pushing Git refs.
@@ -298,6 +304,21 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	}
 	meta.Remote = remote
 
+	if options.StageRelease && options.FinalizeRelease || options.NoRelease && (options.StageRelease || options.FinalizeRelease) {
+		return meta, errors.New("stage-release, finalize-release, and no-release are mutually exclusive")
+	}
+	if options.FinalizeRelease && len(options.ExpectedReleaseAssets) == 0 {
+		return meta, errors.New("finalize-release requires at least one expected-release-asset")
+	}
+	if len(options.ExpectedReleaseAssets) > 0 && !options.FinalizeRelease {
+		return meta, errors.New("expected-release-asset requires finalize-release")
+	}
+	for _, name := range options.ExpectedReleaseAssets {
+		if strings.TrimSpace(name) == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." {
+			return meta, fmt.Errorf("expected release asset must be an exact file name: %q", name)
+		}
+	}
+
 	if options.Tag != "" && options.MajorBranch {
 		return meta, errors.New("tagged publishing cannot be combined with major branch publishing")
 	}
@@ -348,15 +369,21 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		return meta, err
 	}
 
-	assetsConfigured := hasConfiguredReleaseAssets(options)
+	assetsConfigured := !options.FinalizeRelease && hasConfiguredReleaseAssets(options)
 	if options.DryRun {
 		publishProgress(options.Progress, "Validating Git ref publication (dry run)")
 		if err := validatePublishGitRefs(ctx, workDir, &meta, gitState, runner); err != nil {
 			return meta, err
 		}
-		meta.PrePublishStatus = planPublishHook(options.PrePublish)
+		meta.PrePublishStatus = PublishStepSkipped
+		if !options.FinalizeRelease {
+			meta.PrePublishStatus = planPublishHook(options.PrePublish)
+		}
 		if err := publishGitHubRelease(ctx, workDir, gitState.remoteURL, &meta, runner, githubReleaseOptions{
 			disabled:         options.NoRelease,
+			stage:            options.StageRelease,
+			finalize:         options.FinalizeRelease,
+			expectedAssets:   options.ExpectedReleaseAssets,
 			dryRun:           true,
 			assetsConfigured: assetsConfigured,
 			assetPatterns:    options.ReleaseAssets,
@@ -364,6 +391,10 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 			progress:         options.Progress,
 		}); err != nil {
 			return meta, err
+		}
+		if options.StageRelease {
+			skipStagedPublishSteps(&meta)
+			return meta, nil
 		}
 		planPublishProxy(&meta, options.NoProxy)
 		if options.MajorBranch {
@@ -382,7 +413,7 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		return meta, err
 	}
 	githubAuthVerified := false
-	if !options.NoRelease && assetsConfigured {
+	if !options.NoRelease && (assetsConfigured || options.StageRelease || options.FinalizeRelease) {
 		publishProgress(options.Progress, "Checking GitHub CLI authentication")
 		if err := preflightGitHubReleaseAuth(ctx, workDir, gitState.remoteURL, runner); err != nil {
 			return meta, err
@@ -393,9 +424,12 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	if err := ctx.Err(); err != nil {
 		return meta, err
 	}
-	meta.PrePublishStatus, err = runPublishHook(ctx, "pre-publish", options.PrePublish, workDir, meta, runner, options.Progress)
-	if err != nil {
-		return meta, err
+	meta.PrePublishStatus = PublishStepSkipped
+	if !options.FinalizeRelease {
+		meta.PrePublishStatus, err = runPublishHook(ctx, "pre-publish", options.PrePublish, workDir, meta, runner, options.Progress)
+		if err != nil {
+			return meta, err
+		}
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -418,6 +452,9 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 	}
 	if err := publishGitHubRelease(ctx, workDir, gitState.remoteURL, &meta, runner, githubReleaseOptions{
 		disabled:         options.NoRelease,
+		stage:            options.StageRelease,
+		finalize:         options.FinalizeRelease,
+		expectedAssets:   options.ExpectedReleaseAssets,
 		dryRun:           false,
 		authVerified:     githubAuthVerified,
 		assetsConfigured: assetsConfigured,
@@ -425,6 +462,10 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		progress:         options.Progress,
 	}); err != nil {
 		return meta, err
+	}
+	if options.StageRelease {
+		skipStagedPublishSteps(&meta)
+		return meta, nil
 	}
 	if options.NoProxy {
 		publishProgress(options.Progress, "Skipping Go module proxy")
@@ -587,4 +628,11 @@ func publishCommandError(action string, output []byte, err error, name string, a
 		return fmt.Errorf("%s: %s failed: %w", action, command, err)
 	}
 	return fmt.Errorf("%s: %s failed: %w; output: %s", action, command, err, detail)
+}
+
+// skipStagedPublishSteps records steps deferred until the release is finalized.
+func skipStagedPublishSteps(meta *PublishMeta) {
+	meta.ProxyStatus = PublishStepSkipped
+	meta.MajorBranchStatus = PublishStepSkipped
+	meta.PostPublishStatus = PublishStepSkipped
 }

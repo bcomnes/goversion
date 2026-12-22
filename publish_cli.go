@@ -27,6 +27,10 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	timeout := flags.Duration("timeout", 2*time.Minute, "Maximum duration of each external command; use a negative duration to disable")
 	prePublish := flags.String("pre-publish", "", "Shell command to execute after preflight validation and before pushing Git refs")
 	postPublish := flags.String("post-publish", "", "Shell command to execute after publishing completes")
+	stageRelease := flags.Bool("stage-release", false, "Upload assets to a draft without publishing the release")
+	finalizeRelease := flags.Bool("finalize-release", false, "Publish an existing draft without uploading assets or running pre-publish")
+	var expectedAssets arrayFlags
+	flags.Var(&expectedAssets, "expected-release-asset", "Exact uploaded asset name required before finalization. May be repeated.")
 	var releaseAssets arrayFlags
 	flags.Var(&releaseAssets, "release-asset", "File path or glob pattern to upload to the GitHub Release. May be repeated.")
 	releaseAssetsDir := flags.String("release-assets-dir", "", "Directory of regular files to upload to the GitHub Release")
@@ -69,28 +73,31 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	}
 
 	options := goversion.PublishOptions{
-		Tag:              *tag,
-		WorkDir:          *workDir,
-		VersionFile:      *versionFile,
-		Remote:           *remote,
-		Proxy:            *proxy,
-		DryRun:           *dryRun,
-		NoProxy:          *noProxy,
-		NoRelease:        *noRelease,
-		MajorBranch:      *majorBranch,
-		PrePublish:       *prePublish,
-		PostPublish:      *postPublish,
-		ReleaseAssets:    releaseAssets,
-		ReleaseAssetsDir: *releaseAssetsDir,
-		Timeout:          *timeout,
-		Progress:         errorOutput,
+		Tag:                   *tag,
+		WorkDir:               *workDir,
+		VersionFile:           *versionFile,
+		Remote:                *remote,
+		Proxy:                 *proxy,
+		DryRun:                *dryRun,
+		NoProxy:               *noProxy,
+		NoRelease:             *noRelease,
+		StageRelease:          *stageRelease,
+		FinalizeRelease:       *finalizeRelease,
+		ExpectedReleaseAssets: expectedAssets,
+		MajorBranch:           *majorBranch,
+		PrePublish:            *prePublish,
+		PostPublish:           *postPublish,
+		ReleaseAssets:         releaseAssets,
+		ReleaseAssetsDir:      *releaseAssetsDir,
+		Timeout:               *timeout,
+		Progress:              errorOutput,
 	}
 	if err := applyPublishConfig(&options, cfg, loadedConfigPath, setFlags); err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
 		return 1
 	}
 
-	assetsConfigured := len(options.ReleaseAssets) > 0 || strings.TrimSpace(options.ReleaseAssetsDir) != ""
+	assetsConfigured := !options.FinalizeRelease && (len(options.ReleaseAssets) > 0 || strings.TrimSpace(options.ReleaseAssetsDir) != "")
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	meta, err := goversion.PublishContext(ctx, options)
@@ -104,6 +111,8 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 
 	if options.DryRun {
 		fmt.Fprintln(output, "Publish dry run successful; no remote state was changed.")
+	} else if options.StageRelease {
+		fmt.Fprintln(output, "GitHub release staged successfully!")
 	} else {
 		fmt.Fprintln(output, "Go module published successfully!")
 	}

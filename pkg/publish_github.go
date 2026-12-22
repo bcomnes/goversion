@@ -17,6 +17,8 @@ import (
 
 type githubReleaseOptions struct {
 	disabled         bool
+	stage, finalize  bool
+	expectedAssets   []string
 	dryRun           bool
 	authVerified     bool
 	assetsConfigured bool
@@ -67,7 +69,7 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 		publishProgress(opts.progress, "Creating or reusing GitHub Release")
 	}
 	if !opts.authVerified {
-		if opts.assetsConfigured {
+		if opts.assetsConfigured || opts.stage || opts.finalize {
 			if err := preflightGitHubReleaseAuth(ctx, workDir, remoteURL, runner); err != nil {
 				return err
 			}
@@ -121,6 +123,9 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 	if !githubReleaseNotFound(viewOutput) {
 		return publishCommandError("inspect GitHub release", viewOutput, viewErr, "gh", viewArgs...)
 	}
+	if opts.finalize {
+		return fmt.Errorf("cannot finalize %s: no GitHub release exists; stage it first", meta.Tag)
+	}
 	if opts.dryRun {
 		meta.ReleaseStatus = PublishStepPlanned
 		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
@@ -132,6 +137,11 @@ func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *
 	}
 	createOutput, err := runner.Run(ctx, workDir, nil, "gh", createArgs...)
 	if err == nil {
+		if opts.stage {
+			if err := recordReleaseURL(meta, createOutput); err != nil {
+				return err
+			}
+		}
 		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
 			return err
 		}
@@ -164,6 +174,25 @@ func reuseGitHubRelease(ctx context.Context, workDir, repo string, meta *Publish
 	if err := recordReleaseURL(meta, []byte(release.URL)); err != nil {
 		return err
 	}
+	if opts.stage && !release.IsDraft {
+		return fmt.Errorf("cannot stage %s: the GitHub release is already published", meta.Tag)
+	}
+	if opts.finalize {
+		uploaded := make(map[string]bool, len(release.Assets))
+		for _, asset := range release.Assets {
+			uploaded[asset.Name] = asset.State == "uploaded"
+		}
+		for _, name := range opts.expectedAssets {
+			if !uploaded[name] {
+				return fmt.Errorf("cannot finalize %s: expected asset %q is not uploaded", meta.Tag, name)
+			}
+		}
+		if opts.dryRun && release.IsDraft {
+			meta.ReleaseStatus = PublishStepPlanned
+			meta.ReleaseAssetsStatus = PublishStepSkipped
+			return nil
+		}
+	}
 	if !opts.dryRun && release.IsDraft {
 		if err := finishGitHubDraft(ctx, workDir, repo, meta, runner, opts); err != nil {
 			return err
@@ -185,6 +214,9 @@ func reuseGitHubRelease(ctx context.Context, workDir, repo string, meta *Publish
 func finishGitHubDraft(ctx context.Context, workDir, repo string, meta *PublishMeta, runner publishCommandRunner, opts githubReleaseOptions) error {
 	if err := finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts); err != nil {
 		return err
+	}
+	if opts.stage {
+		return nil
 	}
 	publishProgress(opts.progress, "Publishing GitHub Release draft")
 	args := []string{"release", "edit", meta.Tag, "--repo", repo, "--draft=false", "--verify-tag"}

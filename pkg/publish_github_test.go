@@ -273,3 +273,39 @@ func TestReuseImmutableGitHubRelease(t *testing.T) {
 		})
 	}
 }
+
+func TestGitHubStagingAndFinalization(t *testing.T) {
+	const tag = "v1.2.3"
+	const repo = "github.com/acme/tool"
+	const releaseURL = "https://github.com/acme/tool/releases/tag/" + tag
+	const draft = `{"url":"` + releaseURL + `","isDraft":true,"assets":[{"name":"linux.tar.gz","state":"uploaded"},{"name":"mac.tar.gz","state":"starter"}]}`
+	for _, test := range []struct {
+		name      string
+		opts      githubReleaseOptions
+		commands  []publishTestCommand
+		wantError string
+	}{
+		{name: "stage uploads without publishing", opts: githubReleaseOptions{stage: true, assetsConfigured: true, resolvedAssets: []string{"mac.tar.gz"}}, commands: []publishTestCommand{
+			{name: "gh", args: []string{"release", "upload", tag, "--repo", repo, "--clobber", "--", "mac.tar.gz"}},
+		}},
+		{name: "finalize only edits the draft", opts: githubReleaseOptions{finalize: true, expectedAssets: []string{"linux.tar.gz"}}, commands: []publishTestCommand{
+			{name: "gh", args: []string{"release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag"}, out: releaseURL},
+		}},
+		{name: "incomplete asset blocks finalization", opts: githubReleaseOptions{finalize: true, expectedAssets: []string{"mac.tar.gz"}}, wantError: "is not uploaded"},
+		{name: "dry finalization does not edit", opts: githubReleaseOptions{finalize: true, dryRun: true, expectedAssets: []string{"linux.tar.gz"}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			runner := &publishTestRunner{t: t, commands: test.commands}
+			meta := PublishMeta{Tag: tag}
+			err := reuseGitHubRelease(context.Background(), t.TempDir(), repo, &meta, runner, test.opts, []byte(draft))
+			runner.done()
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("expected %q, got %v", test.wantError, err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

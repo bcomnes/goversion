@@ -344,6 +344,36 @@ This mode does not move the tag, change the checkout, or require a clean worktre
 Hooks and release assets still use the configured working directory, so build assets from the release commit if they need to match it.
 `-tag` cannot be combined with `-major-branch`.
 
+#### Stage and finalize a multi-host release (opt-in)
+
+The default `goversion publish` still stages and publishes the release in one invocation.
+For most GitHub Actions workflows, upload build outputs as workflow artifacts in the matrix, then download them and run ordinary `goversion publish` once in a dependent job.
+
+If runners need to upload directly to a GitHub Release draft, prepare the release tag and push it before starting the matrix.
+Run a single `goversion publish -tag v1.2.3 -stage-release` from a coordinator to create the draft before starting parallel uploads (supply only coordinator-owned assets, or no assets).
+Each builder should check out the same tag, stage only its own uniquely named assets, and have GitHub `contents: write` permission.
+For example, with asset patterns explicitly scoped to that builder:
+
+```bash
+goversion publish -tag v1.2.3 -stage-release -release-asset dist/tool-linux-amd64.tar.gz
+```
+
+Staging runs `pre-publish` if configured but skips publishing the draft, seeding the Go proxy, updating the moving major branch, and running `post-publish`.
+Configure hooks and asset paths so each staging job only builds and uploads its own files.
+
+After all builders succeed, run one finalization job with `contents: write` and the complete list of expected asset names:
+
+```bash
+goversion publish -tag v1.2.3 -finalize-release \
+  -expected-release-asset tool-linux-amd64.tar.gz \
+  -expected-release-asset tool-darwin-arm64.tar.gz
+```
+
+Finalization requires an existing release and verifies each listed name is fully uploaded before publishing the draft and running the remaining publish steps.
+It does not run `pre-publish` or upload local files.
+Use the pinned `goversion` CLI directly for these stages in a `go-bump` workflow; don't invoke `go-bump` separately in each job, since it creates a new version commit and tag.
+As with standard publishing, explicit `-tag` cannot be combined with `-major-branch`.
+
 #### Customize publishing
 
 | Option | Purpose |
