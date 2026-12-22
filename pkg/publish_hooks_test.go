@@ -132,11 +132,11 @@ func TestRunPublishHookRealShellExecution(t *testing.T) {
 	var progress bytes.Buffer
 	runner := execPublishCommandRunner{timeout: 10 * time.Second, output: &progress}
 	meta := PublishMeta{
-		ModulePath: "example.com/acme/tool",
-		Version:    "v1.2.3",
-		Tag:        "v1.2.3",
-		HeadCommit: "abcdef0123456789abcdef0123456789abcdef01",
-		Branch:     "main",
+		ModulePath:    "example.com/acme/tool",
+		Version:       "v1.2.3",
+		Tag:           "v1.2.3",
+		ReleaseCommit: "abcdef0123456789abcdef0123456789abcdef01",
+		Branch:        "main",
 	}
 
 	cmd := `printf '%s|%s|%s|%s|%s|%s\n' "$GOVERSION_VERSION" "$GOVERSION_TAG" "$GOVERSION_COMMIT" "$GOVERSION_BRANCH" "$GOVERSION_MODULE_PATH" "$GOVERSION_DRY_RUN" > env.txt && echo hook-ran`

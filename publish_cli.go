@@ -21,6 +21,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	configPath := flags.String("config", "", "Path to a goversion JSON config file (defaults to .config/goversion.json, goversion.json, or .goversion.json)")
 	versionFile := flags.String("version-file", "./version.go", "Path to the Go file containing the published version")
 	workDir := flags.String("workdir", ".", "Go module working directory")
+	tag := flags.String("tag", "", "Publish this exact local release tag without pushing the current branch")
 	remote := flags.String("remote", "origin", "Git remote to publish to")
 	proxy := flags.String("proxy", "https://proxy.golang.org", "Go module proxy to seed after publishing")
 	timeout := flags.Duration("timeout", 2*time.Minute, "Maximum duration of each external command; use a negative duration to disable")
@@ -53,6 +54,10 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	}
 
 	setFlags := visitedFlags(flags)
+	if setFlags["tag"] && *tag == "" {
+		fmt.Fprintln(errorOutput, "Error: -tag requires a non-empty local tag name")
+		return 2
+	}
 	searchDir := "."
 	if setFlags["workdir"] {
 		searchDir = *workDir
@@ -64,6 +69,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	}
 
 	options := goversion.PublishOptions{
+		Tag:              *tag,
 		WorkDir:          *workDir,
 		VersionFile:      *versionFile,
 		Remote:           *remote,
@@ -104,7 +110,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	fmt.Fprintf(output, "Module:  %s\n", meta.ModulePath)
 	fmt.Fprintf(output, "Version: %s\n", meta.Version)
 	fmt.Fprintf(output, "Tag:     %s\n", meta.Tag)
-	fmt.Fprintf(output, "Commit:  %s\n", meta.HeadCommit)
+	fmt.Fprintf(output, "Commit:  %s\n", meta.ReleaseCommit)
 	fmt.Fprintf(output, "Remote:  %s\n", meta.Remote)
 	printHookStep(output, "Pre", meta.PrePublishStatus, options.PrePublish)
 	printPublishStep(output, "Branch", meta.BranchStatus, "publish branch", "published", "already current")
@@ -270,7 +276,9 @@ func printPublishUsage(output io.Writer, flags *flag.FlagSet) {
 
 Publishes an existing goversion commit and tag as a Go module.
 The command validates local and remote preconditions, optionally runs -pre-publish, atomically publishes incomplete Git refs, creates or reuses a GitHub Release through gh when available, optionally uploads release assets, seeds the Go module proxy, and optionally runs -post-publish.
-With -major-branch, it creates or advances the moving vN branch used by GitHub Actions after the release and proxy steps succeed.
+With -tag, it reads release metadata from the tagged commit and does not push the current branch.
+Hooks and release assets still use the configured working directory.
+With -major-branch (incompatible with -tag), it creates or advances the moving vN branch used by GitHub Actions after the release and proxy steps succeed.
 
 With -dry, goversion publish acts as a fail-early preflight check: it exits non-zero on any local or remote precondition failure without executing hooks or mutating remote state.
 Hook commands receive GOVERSION_VERSION, GOVERSION_TAG, GOVERSION_COMMIT, GOVERSION_BRANCH, GOVERSION_MODULE_PATH, and GOVERSION_DRY_RUN.
