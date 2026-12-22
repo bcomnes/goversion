@@ -1,6 +1,7 @@
 package goversion
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -15,16 +16,16 @@ type publishGitState struct {
 }
 
 // inspectPublishGit validates local Git state and records the corresponding remote refs.
-func inspectPublishGit(workDir, modPath string, meta *PublishMeta, runner publishCommandRunner) (publishGitState, error) {
+func inspectPublishGit(ctx context.Context, workDir, modPath string, meta *PublishMeta, runner publishCommandRunner) (publishGitState, error) {
 	var state publishGitState
 
-	if output, err := runner.Run(workDir, nil, "git", "status", "--porcelain"); err != nil {
+	if output, err := runner.Run(ctx, workDir, nil, "git", "status", "--porcelain"); err != nil {
 		return state, publishCommandError("inspect git worktree", output, err, "git", "status", "--porcelain")
 	} else if strings.TrimSpace(string(output)) != "" {
 		return state, fmt.Errorf("git worktree is not clean; commit or stash changes before publishing:\n%s", strings.TrimSpace(string(output)))
 	}
 
-	rootOutput, err := runner.Run(workDir, nil, "git", "rev-parse", "--show-toplevel")
+	rootOutput, err := runner.Run(ctx, workDir, nil, "git", "rev-parse", "--show-toplevel")
 	if err != nil {
 		return state, publishCommandError("find git repository root", rootOutput, err, "git", "rev-parse", "--show-toplevel")
 	}
@@ -33,7 +34,7 @@ func inspectPublishGit(workDir, modPath string, meta *PublishMeta, runner publis
 		return state, err
 	}
 
-	branchOutput, err := runner.Run(workDir, nil, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
+	branchOutput, err := runner.Run(ctx, workDir, nil, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	if err != nil {
 		return state, publishCommandError("determine current branch (detached HEAD is not publishable)", branchOutput, err, "git", "symbolic-ref", "--quiet", "--short", "HEAD")
 	}
@@ -42,14 +43,14 @@ func inspectPublishGit(workDir, modPath string, meta *PublishMeta, runner publis
 		return state, errors.New("current git branch is empty")
 	}
 
-	headOutput, err := runner.Run(workDir, nil, "git", "rev-parse", "--verify", "HEAD")
+	headOutput, err := runner.Run(ctx, workDir, nil, "git", "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return state, publishCommandError("resolve HEAD", headOutput, err, "git", "rev-parse", "--verify", "HEAD")
 	}
 	meta.HeadCommit = strings.TrimSpace(string(headOutput))
 
 	localTagRef := "refs/tags/" + meta.Tag + "^{commit}"
-	localTagOutput, err := runner.Run(workDir, nil, "git", "rev-parse", "--verify", localTagRef)
+	localTagOutput, err := runner.Run(ctx, workDir, nil, "git", "rev-parse", "--verify", localTagRef)
 	if err != nil {
 		return state, publishCommandError("resolve local tag "+meta.Tag, localTagOutput, err, "git", "rev-parse", "--verify", localTagRef)
 	}
@@ -57,7 +58,7 @@ func inspectPublishGit(workDir, modPath string, meta *PublishMeta, runner publis
 		return state, fmt.Errorf("local tag %s resolves to %s, not HEAD %s", meta.Tag, localTagCommit, meta.HeadCommit)
 	}
 
-	remoteOutput, err := runner.Run(workDir, nil, "git", "remote", "get-url", meta.Remote)
+	remoteOutput, err := runner.Run(ctx, workDir, nil, "git", "remote", "get-url", meta.Remote)
 	if err != nil {
 		return state, publishCommandError("find git remote "+meta.Remote, remoteOutput, err, "git", "remote", "get-url", meta.Remote)
 	}
@@ -66,14 +67,14 @@ func inspectPublishGit(workDir, modPath string, meta *PublishMeta, runner publis
 		return state, fmt.Errorf("git remote %s has an empty URL", meta.Remote)
 	}
 
-	state.remoteTagCommit, err = inspectRemoteTag(workDir, meta.Remote, meta.Tag, runner)
+	state.remoteTagCommit, err = inspectRemoteTag(ctx, workDir, meta.Remote, meta.Tag, runner)
 	if err != nil {
 		return state, err
 	}
 	if state.remoteTagCommit != "" && state.remoteTagCommit != meta.HeadCommit {
 		return state, fmt.Errorf("remote tag %s on %s resolves to %s, not HEAD %s", meta.Tag, meta.Remote, state.remoteTagCommit, meta.HeadCommit)
 	}
-	state.remoteBranchCommit, err = inspectRemoteBranch(workDir, meta.Remote, meta.Branch, runner)
+	state.remoteBranchCommit, err = inspectRemoteBranch(ctx, workDir, meta.Remote, meta.Branch, runner)
 	if err != nil {
 		return state, err
 	}
@@ -84,12 +85,12 @@ func inspectPublishGit(workDir, modPath string, meta *PublishMeta, runner publis
 }
 
 // inspectPublishMajorBranch records the opt-in moving major branch checkpoint.
-func inspectPublishMajorBranch(workDir string, meta *PublishMeta, state *publishGitState, runner publishCommandRunner, enabled bool) error {
+func inspectPublishMajorBranch(ctx context.Context, workDir string, meta *PublishMeta, state *publishGitState, runner publishCommandRunner, enabled bool) error {
 	if !enabled {
 		meta.MajorBranchStatus = PublishStepSkipped
 		return nil
 	}
-	remoteCommit, err := inspectRemoteBranch(workDir, meta.Remote, meta.MajorBranch, runner)
+	remoteCommit, err := inspectRemoteBranch(ctx, workDir, meta.Remote, meta.MajorBranch, runner)
 	if err != nil {
 		return err
 	}
@@ -99,7 +100,7 @@ func inspectPublishMajorBranch(workDir string, meta *PublishMeta, state *publish
 }
 
 // publishMajorBranch validates or publishes the opt-in moving major branch using the observed remote value as a lease.
-func publishMajorBranch(workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner, dryRun, enabled bool) error {
+func publishMajorBranch(ctx context.Context, workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner, dryRun, enabled bool) error {
 	if !enabled {
 		meta.MajorBranchStatus = PublishStepSkipped
 		return nil
@@ -113,7 +114,7 @@ func publishMajorBranch(workDir string, meta *PublishMeta, state publishGitState
 	lease := "--force-with-lease=" + ref + ":" + state.remoteMajorCommit
 	if dryRun {
 		args := []string{"push", "--dry-run", lease, meta.Remote, meta.HeadCommit + ":" + ref}
-		output, err := runner.Run(workDir, nil, "git", args...)
+		output, err := runner.Run(ctx, workDir, nil, "git", args...)
 		if err != nil {
 			return publishCommandError("validate moving major branch "+meta.MajorBranch, output, err, "git", args...)
 		}
@@ -122,14 +123,14 @@ func publishMajorBranch(workDir string, meta *PublishMeta, state publishGitState
 	}
 
 	updateArgs := []string{"update-ref", ref, meta.HeadCommit}
-	if output, err := runner.Run(workDir, nil, "git", updateArgs...); err != nil {
+	if output, err := runner.Run(ctx, workDir, nil, "git", updateArgs...); err != nil {
 		return publishCommandError("update local moving major branch "+meta.MajorBranch, output, err, "git", updateArgs...)
 	}
 	pushArgs := []string{"push", lease, meta.Remote, ref + ":" + ref}
-	if output, err := runner.Run(workDir, nil, "git", pushArgs...); err != nil {
+	if output, err := runner.Run(ctx, workDir, nil, "git", pushArgs...); err != nil {
 		return publishCommandError("publish moving major branch "+meta.MajorBranch, output, err, "git", pushArgs...)
 	}
-	remoteCommit, err := inspectRemoteBranch(workDir, meta.Remote, meta.MajorBranch, runner)
+	remoteCommit, err := inspectRemoteBranch(ctx, workDir, meta.Remote, meta.MajorBranch, runner)
 	if err != nil {
 		return err
 	}
@@ -149,13 +150,13 @@ func statusForRemoteCommit(remoteCommit, headCommit string) PublishStepStatus {
 }
 
 // validatePublishGitRefs dry-runs the atomic push required by the publish plan.
-func validatePublishGitRefs(workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner) error {
+func validatePublishGitRefs(ctx context.Context, workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner) error {
 	refspecs := publishGitRefspecs(meta, state)
 	if len(refspecs) == 0 {
 		return nil
 	}
 	args := append([]string{"push", "--dry-run", "--atomic", meta.Remote}, refspecs...)
-	output, err := runner.Run(workDir, nil, "git", args...)
+	output, err := runner.Run(ctx, workDir, nil, "git", args...)
 	if err != nil {
 		return publishCommandError("validate Git ref publication", output, err, "git", args...)
 	}
@@ -163,11 +164,11 @@ func validatePublishGitRefs(workDir string, meta *PublishMeta, state publishGitS
 }
 
 // publishGitRefs atomically pushes missing refs and verifies their resulting commits.
-func publishGitRefs(workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner) error {
+func publishGitRefs(ctx context.Context, workDir string, meta *PublishMeta, state publishGitState, runner publishCommandRunner) error {
 	refspecs := publishGitRefspecs(meta, state)
 	if len(refspecs) != 0 {
 		pushArgs := append([]string{"push", "--atomic", meta.Remote}, refspecs...)
-		pushOutput, err := runner.Run(workDir, nil, "git", pushArgs...)
+		pushOutput, err := runner.Run(ctx, workDir, nil, "git", pushArgs...)
 		if err != nil {
 			return publishCommandError("atomically publish Git refs", pushOutput, err, "git", pushArgs...)
 		}
@@ -179,14 +180,14 @@ func publishGitRefs(workDir string, meta *PublishMeta, state publishGitState, ru
 		}
 	}
 
-	remoteTagCommit, err := inspectRemoteTag(workDir, meta.Remote, meta.Tag, runner)
+	remoteTagCommit, err := inspectRemoteTag(ctx, workDir, meta.Remote, meta.Tag, runner)
 	if err != nil {
 		return err
 	}
 	if remoteTagCommit != meta.HeadCommit {
 		return fmt.Errorf("remote tag %s on %s resolves to %q after push, expected HEAD %s", meta.Tag, meta.Remote, remoteTagCommit, meta.HeadCommit)
 	}
-	remoteBranchCommit, err := inspectRemoteBranch(workDir, meta.Remote, meta.Branch, runner)
+	remoteBranchCommit, err := inspectRemoteBranch(ctx, workDir, meta.Remote, meta.Branch, runner)
 	if err != nil {
 		return err
 	}
@@ -209,9 +210,9 @@ func publishGitRefspecs(meta *PublishMeta, state publishGitState) []string {
 }
 
 // inspectRemoteBranch resolves a remote branch commit, returning an empty value when absent.
-func inspectRemoteBranch(workDir, remote, branch string, runner publishCommandRunner) (string, error) {
+func inspectRemoteBranch(ctx context.Context, workDir, remote, branch string, runner publishCommandRunner) (string, error) {
 	args := []string{"ls-remote", "--heads", remote, "refs/heads/" + branch}
-	output, err := runner.Run(workDir, nil, "git", args...)
+	output, err := runner.Run(ctx, workDir, nil, "git", args...)
 	if err != nil {
 		return "", publishCommandError("inspect remote branch "+branch, output, err, "git", args...)
 	}
@@ -226,9 +227,9 @@ func inspectRemoteBranch(workDir, remote, branch string, runner publishCommandRu
 }
 
 // inspectRemoteTag resolves a remote tag commit, peeling annotated tags when necessary.
-func inspectRemoteTag(workDir, remote, tag string, runner publishCommandRunner) (string, error) {
+func inspectRemoteTag(ctx context.Context, workDir, remote, tag string, runner publishCommandRunner) (string, error) {
 	args := []string{"ls-remote", "--tags", remote, "refs/tags/" + tag, "refs/tags/" + tag + "^{}"}
-	output, err := runner.Run(workDir, nil, "git", args...)
+	output, err := runner.Run(ctx, workDir, nil, "git", args...)
 	if err != nil {
 		return "", publishCommandError("inspect remote tag "+tag, output, err, "git", args...)
 	}

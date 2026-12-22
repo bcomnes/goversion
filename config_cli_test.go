@@ -198,3 +198,48 @@ func TestCLIMissingExplicitConfigFails(t *testing.T) {
 		t.Fatalf("unexpected error output:\n%s", output)
 	}
 }
+
+func TestCLIConfigWorkDirResolvedFromConfigBaseDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is not available")
+	}
+
+	repoDir := t.TempDir()
+	runTestCmd(t, repoDir, "git", "init")
+	runTestCmd(t, repoDir, "git", "config", "user.email", "test@example.com")
+	runTestCmd(t, repoDir, "git", "config", "user.name", "Test User")
+
+	nestedDir := filepath.Join(repoDir, "tools", "widget")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDir, ".config"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "go.mod"), []byte("module example.com/acme/repo/tools/widget\n\ngo 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "version.go"), []byte("package widget\n\nvar Version = \"1.0.0\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".config", "goversion.json"), []byte(`{"workDir":"tools/widget"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestCmd(t, repoDir, "git", "add", ".")
+	runTestCmd(t, repoDir, "git", "commit", "-m", "initial")
+
+	// Invoking from inside tools/widget still resolves workDir relative to repo root.
+	cmd := exec.Command(os.Args[0], "-dry", "patch")
+	cmd.Dir = nestedDir
+	cmd.Env = append(os.Environ(), "GO_HELPER_PROCESS=1")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("dry run from nested dir failed: %v\n%s", err, output)
+	}
+	outStr := string(output)
+	for _, want := range []string{"Old Version: 1.0.0", "New Version: 1.0.1", "Tag:         tools/widget/v1.0.1"} {
+		if !strings.Contains(outStr, want) {
+			t.Errorf("output missing %q:\n%s", want, outStr)
+		}
+	}
+}

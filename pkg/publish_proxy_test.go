@@ -49,7 +49,7 @@ func TestSeedPublishProxy(t *testing.T) {
 	meta := proxyTestMeta()
 	var progress bytes.Buffer
 
-	if err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, &progress, false); err != nil {
+	if err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, &progress, false); err != nil {
 		t.Fatalf("seedPublishProxy returned error: %v", err)
 	}
 	runner.done()
@@ -74,7 +74,7 @@ func TestSeedPublishProxyRetriesTransientFailure(t *testing.T) {
 	meta := proxyTestMeta()
 	var progress bytes.Buffer
 
-	if err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, &progress, false); err != nil {
+	if err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, &progress, false); err != nil {
 		t.Fatalf("seedPublishProxy returned error: %v", err)
 	}
 	runner.done()
@@ -100,7 +100,7 @@ func TestSeedPublishProxyExhaustsTransientRetries(t *testing.T) {
 	runner := &publishTestRunner{t: t, commands: []publishTestCommand{failure, failure, failure}}
 	meta := proxyTestMeta()
 
-	err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
+	err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "503 Service Unavailable") {
 		t.Fatalf("expected final proxy error, got %v", err)
 	}
@@ -120,7 +120,7 @@ func TestSeedPublishProxyStopsWhenBackoffIsCanceled(t *testing.T) {
 	}
 	meta := proxyTestMeta()
 
-	err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
+	err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled backoff, got %v", err)
 	}
@@ -154,7 +154,7 @@ func TestSeedPublishProxyRejectsMismatchedResponse(t *testing.T) {
 	}}
 	meta := proxyTestMeta()
 
-	err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
+	err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "verify Go module proxy response") {
 		t.Fatalf("expected proxy verification error, got %v", err)
 	}
@@ -168,7 +168,7 @@ func TestSeedPublishProxyDisabled(t *testing.T) {
 	runner := &publishTestRunner{t: t}
 	meta := PublishMeta{ProxyStatus: PublishStepPending}
 
-	if err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, nil, true); err != nil {
+	if err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, nil, true); err != nil {
 		t.Fatalf("seedPublishProxy returned error: %v", err)
 	}
 	if meta.ProxyStatus != PublishStepSkipped {
@@ -182,7 +182,7 @@ func TestSeedPublishProxyError(t *testing.T) {
 	}}
 	meta := proxyTestMeta()
 
-	err := seedPublishProxy(t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
+	err := seedPublishProxy(context.Background(), t.TempDir(), "https://proxy.example", &meta, runner, nil, false)
 	if err == nil || !strings.Contains(err.Error(), "seed Go module proxy") {
 		t.Fatalf("expected proxy error, got %v", err)
 	}

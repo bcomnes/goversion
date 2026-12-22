@@ -1,6 +1,7 @@
 package goversion
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -64,8 +65,8 @@ func TestResolvePublishReleaseAssetsErrorsAndDryRunWarnings(t *testing.T) {
 	}
 
 	// Directory passed as literal asset is rejected even in dry run.
-	if _, _, err := resolvePublishReleaseAssets(dir, []string{"a"}, "", true); err == nil || !strings.Contains(err.Error(), "-release-assets-dir") {
-		t.Fatalf("expected directory error for -release-asset, got %v", err)
+	if _, _, err := resolvePublishReleaseAssets(dir, []string{"a"}, "", true); err == nil || !strings.Contains(err.Error(), "ReleaseAssetsDir") {
+		t.Fatalf("expected directory error for literal asset, got %v", err)
 	}
 
 	// Regular file passed as assets dir is rejected even in dry run.
@@ -101,7 +102,7 @@ func TestPublishUploadsReleaseAssets(t *testing.T) {
 		publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", "github.com/acme/tool", "--clobber", "--", filepath.Join("dist", "SHA256SUMS.txt"), filepath.Join("dist", "tool_1.2.3.tar.gz")}},
 	)
 
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:          dir,
 		NoProxy:          true,
 		ReleaseAssetsDir: "dist",
@@ -125,7 +126,7 @@ func TestPublishMissingAssetsAbortsBeforePush(t *testing.T) {
 	tag := "v1.2.3"
 	runner := preflightRunnerWithRefs(t, dir, head, tag, "git@github.com:acme/tool.git", "", "")
 
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:       dir,
 		ReleaseAssets: []string{"dist/*.tar.gz"},
 	}, runner)
@@ -146,7 +147,7 @@ func TestPublishReleaseAssetsSkippedUnderNoReleaseAndDryRunPreview(t *testing.T)
 
 	// Skipped under -no-release even if dist/ does not exist.
 	runner := preflightRunnerWithRefs(t, dir, head, tag, remoteURL, head, head)
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:          dir,
 		DryRun:           true,
 		NoRelease:        true,
@@ -169,7 +170,7 @@ func TestPublishReleaseAssetsSkippedUnderNoReleaseAndDryRunPreview(t *testing.T)
 		publishTestCommand{name: "gh", args: []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}, out: "acme/tool\n"},
 		publishTestCommand{name: "gh", args: []string{"release", "view", tag, "--repo", "github.com/acme/tool", "--json", "url", "--jq", ".url"}, out: "release not found\n", err: errors.New("not found")},
 	)
-	meta, err = publish(PublishOptions{
+	meta, err = publish(context.Background(), PublishOptions{
 		WorkDir:          dir,
 		DryRun:           true,
 		NoProxy:          true,
@@ -202,7 +203,7 @@ func TestPublishUploadsReleaseAssetsOnReusedRelease(t *testing.T) {
 		publishTestCommand{name: "gh", args: []string{"release", "upload", tag, "--repo", "github.com/acme/tool", "--clobber", "--", filepath.Join("dist", "app.tar.gz")}},
 	)
 
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:       dir,
 		NoProxy:       true,
 		ReleaseAssets: []string{"dist/*.tar.gz"},
@@ -221,8 +222,8 @@ type prePublishAssetRunner struct {
 	onPrePublish func()
 }
 
-func (r *prePublishAssetRunner) Run(dir string, env []string, name string, args ...string) ([]byte, error) {
-	out, err := r.publishTestRunner.Run(dir, env, name, args...)
+func (r *prePublishAssetRunner) Run(ctx context.Context, dir string, env []string, name string, args ...string) ([]byte, error) {
+	out, err := r.publishTestRunner.Run(ctx, dir, env, name, args...)
 	if err == nil && len(args) >= 2 && args[1] == "build-assets" && r.onPrePublish != nil {
 		r.onPrePublish()
 	}
@@ -264,7 +265,7 @@ func TestPublishPrePublishGeneratesReleaseAssets(t *testing.T) {
 		},
 	}
 
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:          dir,
 		NoProxy:          true,
 		PrePublish:       "build-assets",

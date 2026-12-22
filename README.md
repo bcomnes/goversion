@@ -389,7 +389,7 @@ Discovery searches from the working directory up to the enclosing Git repository
 Explicit CLI flags always override values loaded from the config file.
 Pass `-config <path>` to load a specific file or `-config=""` to ignore repository config files.
 Unknown keys (such as `$schema` or CI-only fields) are ignored so local releases and CI workflows can share a single config file.
-Relative paths in the config file are resolved relative to the project working directory.
+`workDir` is resolved relative to the config file's project directory (the parent of `.config/` when placed inside `.config/`), and all other relative paths are resolved relative to the effective working directory.
 
 ```json
 {

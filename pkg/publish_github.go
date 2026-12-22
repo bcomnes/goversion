@@ -3,87 +3,150 @@ package goversion
 import (
 	"context"
 	"errors"
+	"io"
 	"net/url"
 	"strings"
 
 	"golang.org/x/mod/semver"
 )
 
-// publishGitHubRelease plans, creates, or reuses the release associated with meta.Tag
-// and returns the resolved GitHub repository identifier when a release is available.
-func publishGitHubRelease(workDir, remoteURL string, meta *PublishMeta, runner publishCommandRunner, disabled, dryRun bool) (string, error) {
-	if disabled {
+type githubReleaseOptions struct {
+	disabled         bool
+	dryRun           bool
+	assetsConfigured bool
+	assetPatterns    []string
+	assetsDir        string
+	resolvedAssets   []string
+	progress         io.Writer
+}
+
+// publishGitHubRelease plans, creates, or reuses the GitHub Release for meta.Tag
+// and handles any configured release asset planning or upload within the GitHub domain.
+func publishGitHubRelease(ctx context.Context, workDir, remoteURL string, meta *PublishMeta, runner publishCommandRunner, opts githubReleaseOptions) error {
+	if opts.disabled {
+		publishProgress(opts.progress, "Skipping GitHub Release")
 		meta.ReleaseStatus = PublishStepSkipped
-		return "", nil
+		meta.ReleaseAssetsStatus = PublishStepSkipped
+		return nil
+	}
+	if opts.dryRun {
+		publishProgress(opts.progress, "Checking GitHub Release")
+	} else {
+		publishProgress(opts.progress, "Creating or reusing GitHub Release")
 	}
 	if _, err := runner.LookPath("gh"); err != nil {
 		meta.ReleaseStatus = PublishStepSkipped
+		meta.ReleaseAssetsStatus = PublishStepSkipped
 		meta.Warnings = append(meta.Warnings, "GitHub release skipped because gh was not found; install GitHub CLI and run gh auth login before publishing the release")
-		return "", nil
+		return nil
 	}
 
 	authArgs := []string{"auth", "status"}
 	if host := gitRemoteHost(remoteURL); host != "" {
 		authArgs = append(authArgs, "--hostname", host)
 	}
-	authOutput, err := runner.Run(workDir, nil, "gh", authArgs...)
+	authOutput, err := runner.Run(ctx, workDir, nil, "gh", authArgs...)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return "", publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
+			return publishCommandError("check GitHub authentication", authOutput, err, "gh", authArgs...)
 		}
 		meta.ReleaseStatus = PublishStepSkipped
+		meta.ReleaseAssetsStatus = PublishStepSkipped
 		warning := "GitHub release skipped because gh authentication failed; run gh auth login and retry"
 		if detail := strings.TrimSpace(string(authOutput)); detail != "" {
 			warning += ": " + detail
 		}
 		meta.Warnings = append(meta.Warnings, warning)
-		return "", nil
+		return nil
 	}
 
 	repoArgs := []string{"repo", "view", remoteURL, "--json", "nameWithOwner", "--jq", ".nameWithOwner"}
-	repoOutput, err := runner.Run(workDir, nil, "gh", repoArgs...)
+	repoOutput, err := runner.Run(ctx, workDir, nil, "gh", repoArgs...)
 	if err != nil {
-		return "", publishCommandError("resolve GitHub repository for remote", repoOutput, err, "gh", repoArgs...)
+		return publishCommandError("resolve GitHub repository for remote", repoOutput, err, "gh", repoArgs...)
 	}
 	repo := strings.TrimSpace(string(repoOutput))
 	if repo == "" {
-		return "", errors.New("gh repo view returned an empty repository name")
+		return errors.New("gh repo view returned an empty repository name")
 	}
 	if host := gitRemoteHost(remoteURL); host != "" {
 		repo = host + "/" + repo
 	}
 
 	viewArgs := []string{"release", "view", meta.Tag, "--repo", repo, "--json", "url", "--jq", ".url"}
-	viewOutput, viewErr := runner.Run(workDir, nil, "gh", viewArgs...)
+	viewOutput, viewErr := runner.Run(ctx, workDir, nil, "gh", viewArgs...)
 	if viewErr == nil {
 		meta.ReleaseStatus = PublishStepReused
-		return repo, recordReleaseURL(meta, viewOutput)
+		if err := recordReleaseURL(meta, viewOutput); err != nil {
+			return err
+		}
+		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
 	}
 	if !githubReleaseNotFound(viewOutput) {
-		return "", publishCommandError("inspect GitHub release", viewOutput, viewErr, "gh", viewArgs...)
+		return publishCommandError("inspect GitHub release", viewOutput, viewErr, "gh", viewArgs...)
 	}
-	if dryRun {
+	if opts.dryRun {
 		meta.ReleaseStatus = PublishStepPlanned
-		return repo, nil
+		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
 	}
 
 	createArgs := []string{"release", "create", meta.Tag, "--verify-tag", "--generate-notes", "--title", meta.Tag, "--repo", repo}
 	if semver.Prerelease(meta.Version) != "" {
 		createArgs = append(createArgs, "--prerelease")
 	}
-	createOutput, err := runner.Run(workDir, nil, "gh", createArgs...)
+	createOutput, err := runner.Run(ctx, workDir, nil, "gh", createArgs...)
 	if err == nil {
 		meta.ReleaseStatus = PublishStepCompleted
-		return repo, recordReleaseURL(meta, createOutput)
+		if err := recordReleaseURL(meta, createOutput); err != nil {
+			return err
+		}
+		return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
 	}
 	if strings.Contains(strings.ToLower(string(createOutput)), "already exists") {
-		viewOutput, viewErr = runner.Run(workDir, nil, "gh", viewArgs...)
+		viewOutput, viewErr = runner.Run(ctx, workDir, nil, "gh", viewArgs...)
 		if viewErr == nil {
 			meta.ReleaseStatus = PublishStepReused
-			return repo, recordReleaseURL(meta, viewOutput)
+			if err := recordReleaseURL(meta, viewOutput); err != nil {
+				return err
+			}
+			return finalizeGitHubReleaseAssets(ctx, workDir, repo, meta, runner, opts)
 		}
 	}
-	return "", publishCommandError("create GitHub release", createOutput, err, "gh", createArgs...)
+	return publishCommandError("create GitHub release", createOutput, err, "gh", createArgs...)
+}
+
+// finalizeGitHubReleaseAssets plans or uploads configured assets for an active GitHub Release.
+func finalizeGitHubReleaseAssets(ctx context.Context, workDir, repo string, meta *PublishMeta, runner publishCommandRunner, opts githubReleaseOptions) error {
+	if !opts.assetsConfigured {
+		meta.ReleaseAssetsStatus = PublishStepSkipped
+		return nil
+	}
+	if opts.dryRun {
+		assets, warnings, err := resolvePublishReleaseAssets(workDir, opts.assetPatterns, opts.assetsDir, true)
+		if err != nil {
+			return err
+		}
+		meta.ReleaseAssets = assets
+		meta.Warnings = append(meta.Warnings, warnings...)
+		meta.ReleaseAssetsStatus = PublishStepPlanned
+		return nil
+	}
+	publishProgress(opts.progress, "Uploading GitHub Release assets")
+	return uploadGitHubReleaseAssets(ctx, workDir, repo, opts.resolvedAssets, meta, runner)
+}
+
+// uploadGitHubReleaseAssets uploads resolved release assets to the GitHub Release using gh.
+func uploadGitHubReleaseAssets(ctx context.Context, workDir, repo string, assets []string, meta *PublishMeta, runner publishCommandRunner) error {
+	args := make([]string, 0, 7+len(assets))
+	args = append(args, "release", "upload", meta.Tag, "--repo", repo, "--clobber", "--")
+	args = append(args, assets...)
+	output, err := runner.Run(ctx, workDir, nil, "gh", args...)
+	if err != nil {
+		return publishCommandError("upload GitHub release assets", output, err, "gh", args...)
+	}
+	meta.ReleaseAssets = append([]string(nil), assets...)
+	meta.ReleaseAssetsStatus = PublishStepCompleted
+	return nil
 }
 
 // recordReleaseURL stores and validates a URL returned by a gh release command.

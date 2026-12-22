@@ -19,12 +19,13 @@ var configFileNames = []string{
 
 // Config defines optional repository-level defaults loaded from a goversion config file.
 //
-// Relative paths in Config are resolved relative to the project working directory,
-// matching the behavior of explicit CLI flags.
+// WorkDir is resolved relative to the config file's project directory (the parent of .config/ when placed in .config/).
+// All other relative paths in Config are resolved relative to the effective working directory,
+// matching explicit CLI flag behavior.
 type Config struct {
-	// WorkDir is the default Go module working directory.
+	// WorkDir is the default Go module working directory shared by versioning and publishing.
 	WorkDir string `json:"workDir,omitempty"`
-	// VersionFile is the default path to the Go file containing Version.
+	// VersionFile is the default path to the Go file containing Version, shared by versioning and publishing.
 	VersionFile string `json:"versionFile,omitempty"`
 	// Files lists additional files staged and committed during version bumps.
 	Files []string `json:"files,omitempty"`
@@ -38,12 +39,8 @@ type Config struct {
 	Publish PublishConfig `json:"publish,omitempty"`
 }
 
-// PublishConfig defines optional repository-level defaults for publishing a release.
+// PublishConfig defines optional repository-level defaults specific to publishing a release.
 type PublishConfig struct {
-	// WorkDir overrides the top-level WorkDir for publishing.
-	WorkDir string `json:"workDir,omitempty"`
-	// VersionFile overrides the top-level VersionFile for publishing.
-	VersionFile string `json:"versionFile,omitempty"`
 	// Remote is the default Git remote to publish to.
 	Remote string `json:"remote,omitempty"`
 	// Proxy is the default Go module proxy to seed.

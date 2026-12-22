@@ -1,6 +1,7 @@
 package goversion
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -14,7 +15,7 @@ func TestPublishMajorBranchDryRunUsesAbsentLeaseWithoutLocalMutation(t *testing.
 	}}
 	meta := PublishMeta{Remote: "upstream", MajorBranch: "v2", HeadCommit: head, MajorBranchStatus: PublishStepPlanned}
 
-	if err := publishMajorBranch(t.TempDir(), &meta, publishGitState{}, runner, true, true); err != nil {
+	if err := publishMajorBranch(context.Background(), t.TempDir(), &meta, publishGitState{}, runner, true, true); err != nil {
 		t.Fatalf("publishMajorBranch dry run returned error: %v", err)
 	}
 	runner.done()
@@ -34,7 +35,7 @@ func TestPublishMajorBranchAdvancesWithObservedLeaseAndVerifies(t *testing.T) {
 	}}
 	meta := PublishMeta{Remote: "upstream", MajorBranch: "v3", HeadCommit: head, MajorBranchStatus: PublishStepPlanned}
 
-	if err := publishMajorBranch(t.TempDir(), &meta, publishGitState{remoteMajorCommit: observed}, runner, false, true); err != nil {
+	if err := publishMajorBranch(context.Background(), t.TempDir(), &meta, publishGitState{remoteMajorCommit: observed}, runner, false, true); err != nil {
 		t.Fatalf("publishMajorBranch returned error: %v", err)
 	}
 	runner.done()
@@ -48,7 +49,7 @@ func TestPublishMajorBranchReusesCurrentRemote(t *testing.T) {
 	runner := &publishTestRunner{t: t}
 	meta := PublishMeta{Remote: "origin", MajorBranch: "v1", HeadCommit: head, MajorBranchStatus: PublishStepReused}
 
-	if err := publishMajorBranch(t.TempDir(), &meta, publishGitState{remoteMajorCommit: head}, runner, false, true); err != nil {
+	if err := publishMajorBranch(context.Background(), t.TempDir(), &meta, publishGitState{remoteMajorCommit: head}, runner, false, true); err != nil {
 		t.Fatalf("publishMajorBranch returned error: %v", err)
 	}
 	runner.done()
@@ -67,7 +68,7 @@ func TestPublishMajorBranchLeaseFailureIsResumable(t *testing.T) {
 	}}
 	meta := PublishMeta{Remote: "origin", MajorBranch: "v4", HeadCommit: head, MajorBranchStatus: PublishStepPlanned}
 
-	err := publishMajorBranch(t.TempDir(), &meta, publishGitState{remoteMajorCommit: observed}, runner, false, true)
+	err := publishMajorBranch(context.Background(), t.TempDir(), &meta, publishGitState{remoteMajorCommit: observed}, runner, false, true)
 	if err == nil || !strings.Contains(err.Error(), "stale info") {
 		t.Fatalf("expected lease failure, got %v", err)
 	}

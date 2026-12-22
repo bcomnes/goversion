@@ -92,8 +92,6 @@ func TestLoadConfigFileAllFieldsAndUnknownKeys(t *testing.T) {
 		"postBump": "./scripts/post-bump.sh",
 		"skipDocs": true,
 		"publish": {
-			"workDir": ".",
-			"versionFile": "cmd/version.go",
 			"remote": "upstream",
 			"proxy": "https://proxy.example.com",
 			"timeout": "5m",
@@ -123,7 +121,7 @@ func TestLoadConfigFileAllFieldsAndUnknownKeys(t *testing.T) {
 	if !reflect.DeepEqual(cfg.BumpFiles, []string{"docs/version.txt"}) {
 		t.Fatalf("unexpected bumpFiles: %v", cfg.BumpFiles)
 	}
-	if cfg.Publish.WorkDir != "." || cfg.Publish.VersionFile != "cmd/version.go" || cfg.Publish.Remote != "upstream" || cfg.Publish.Proxy != "https://proxy.example.com" {
+	if cfg.Publish.Remote != "upstream" || cfg.Publish.Proxy != "https://proxy.example.com" {
 		t.Fatalf("unexpected publish config: %+v", cfg.Publish)
 	}
 	if cfg.Publish.Timeout != "5m" || cfg.Publish.PrePublish != "go test ./..." || cfg.Publish.PostPublish != "./scripts/notify.sh" || cfg.Publish.ReleaseAssetsDir != "dist" {

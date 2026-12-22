@@ -32,7 +32,7 @@ func TestPublishGitHubUnavailable(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			runner := &publishTestRunner{t: t, commands: test.commands, lookErr: test.lookErr}
 			meta := PublishMeta{Tag: "v1.2.3", Version: "v1.2.3", ReleaseStatus: PublishStepPending}
-			if _, err := publishGitHubRelease(t.TempDir(), "git@example.com:acme/tool.git", &meta, runner, false, false); err != nil {
+			if err := publishGitHubRelease(context.Background(), t.TempDir(), "git@example.com:acme/tool.git", &meta, runner, githubReleaseOptions{}); err != nil {
 				t.Fatalf("publishGitHubRelease returned error: %v", err)
 			}
 			runner.done()
@@ -49,7 +49,7 @@ func TestPublishGitHubAuthenticationTimeoutIsFatal(t *testing.T) {
 	}}
 	meta := PublishMeta{Tag: "v1.2.3", Version: "v1.2.3", ReleaseStatus: PublishStepPending}
 
-	_, err := publishGitHubRelease(t.TempDir(), "git@example.com:acme/tool.git", &meta, runner, false, false)
+	err := publishGitHubRelease(context.Background(), t.TempDir(), "git@example.com:acme/tool.git", &meta, runner, githubReleaseOptions{})
 	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "check GitHub authentication") {
 		t.Fatalf("expected fatal authentication timeout, got %v", err)
 	}
@@ -135,7 +135,7 @@ func TestPublishGitHubReleaseStatuses(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			runner := &publishTestRunner{t: t, commands: test.commands}
 			meta := PublishMeta{Tag: tag, Version: tag, ReleaseStatus: PublishStepPending}
-			_, err := publishGitHubRelease(t.TempDir(), remoteURL, &meta, runner, test.disabled, test.dryRun)
+			err := publishGitHubRelease(context.Background(), t.TempDir(), remoteURL, &meta, runner, githubReleaseOptions{disabled: test.disabled, dryRun: test.dryRun})
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("expected error containing %q, got %v", test.wantErr, err)
@@ -163,7 +163,7 @@ func TestPublishGitHubReleaseCreateRaceReusesRelease(t *testing.T) {
 	}}
 	meta := PublishMeta{Tag: "v1.2.3", Version: "v1.2.3", ReleaseStatus: PublishStepPending}
 
-	if _, err := publishGitHubRelease(t.TempDir(), "git@github.com:acme/tool.git", &meta, runner, false, false); err != nil {
+	if err := publishGitHubRelease(context.Background(), t.TempDir(), "git@github.com:acme/tool.git", &meta, runner, githubReleaseOptions{}); err != nil {
 		t.Fatalf("publishGitHubRelease returned error: %v", err)
 	}
 	runner.done()

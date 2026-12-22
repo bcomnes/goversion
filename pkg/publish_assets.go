@@ -68,7 +68,7 @@ func resolvePublishReleaseAssets(workDir string, patterns []string, assetsDir st
 			}
 			if info.IsDir() {
 				if !isGlob {
-					return nil, nil, fmt.Errorf("release asset %q is a directory; use -release-assets-dir to upload files from a directory", pattern)
+					return nil, nil, fmt.Errorf("release asset %q is a directory; configure ReleaseAssetsDir to upload files from a directory", pattern)
 				}
 				continue
 			}
@@ -147,18 +147,4 @@ func formatAssetPath(workDir, absPath string) string {
 		return rel
 	}
 	return absPath
-}
-
-// uploadGitHubReleaseAssets uploads resolved release assets to the GitHub Release using gh.
-func uploadGitHubReleaseAssets(workDir, repo string, assets []string, meta *PublishMeta, runner publishCommandRunner) error {
-	args := make([]string, 0, 7+len(assets))
-	args = append(args, "release", "upload", meta.Tag, "--repo", repo, "--clobber", "--")
-	args = append(args, assets...)
-	output, err := runner.Run(workDir, nil, "gh", args...)
-	if err != nil {
-		return publishCommandError("upload GitHub release assets", output, err, "gh", args...)
-	}
-	meta.ReleaseAssets = append([]string(nil), assets...)
-	meta.ReleaseAssetsStatus = PublishStepCompleted
-	return nil
 }

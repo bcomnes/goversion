@@ -1,6 +1,7 @@
 package goversion
 
 import (
+	"context"
 	"io"
 	"runtime"
 	"strconv"
@@ -36,18 +37,18 @@ func planPublishHook(command string) PublishStepStatus {
 }
 
 // runPublishHook executes a configured pre-publish or post-publish command in workDir.
-func runPublishHook(stage, command, workDir string, meta PublishMeta, dryRun bool, runner publishCommandRunner, progress io.Writer) (PublishStepStatus, error) {
+func runPublishHook(ctx context.Context, stage, command, workDir string, meta PublishMeta, runner publishCommandRunner, progress io.Writer) (PublishStepStatus, error) {
 	trimmed := strings.TrimSpace(command)
 	if trimmed == "" {
 		return PublishStepSkipped, nil
 	}
-	if dryRun {
-		return PublishStepPlanned, nil
+	if err := ctx.Err(); err != nil {
+		return PublishStepPending, err
 	}
 
 	publishProgress(progress, "Running "+stage+" hook")
 	shell, flag := publishHookShell()
-	output, err := runner.Run(workDir, publishHookEnv(meta, dryRun), shell, flag, trimmed)
+	output, err := runner.Run(ctx, workDir, publishHookEnv(meta, false), shell, flag, trimmed)
 	if err != nil {
 		return PublishStepPending, publishCommandError("run "+stage+" hook", output, err, shell, flag, trimmed)
 	}

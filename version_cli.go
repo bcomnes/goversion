@@ -74,36 +74,12 @@ func runVersionCommand(arguments []string, output, errorOutput io.Writer) int {
 	if setFlags["workdir"] {
 		searchDir = *workDir
 	}
-	cfg, err := loadCLIConfig(searchDir, *configPath, setFlags["config"])
+	cfg, loadedConfigPath, err := loadCLIConfig(searchDir, *configPath, setFlags["config"])
 	if err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
 		return 1
 	}
-	if !setFlags["workdir"] && cfg.WorkDir != "" {
-		*workDir = cfg.WorkDir
-	}
-	if !setFlags["version-file"] && cfg.VersionFile != "" {
-		*versionFile = cfg.VersionFile
-	}
-	if !setFlags["file"] && len(cfg.Files) > 0 {
-		extraFiles = append(arrayFlags(nil), cfg.Files...)
-	}
-	if !setFlags["bump-file"] && len(cfg.BumpFiles) > 0 {
-		bumpFiles = append(arrayFlags(nil), cfg.BumpFiles...)
-	}
-	if !setFlags["post-bump"] && cfg.PostBump != "" {
-		*postBump = cfg.PostBump
-	}
-	if !setFlags["skip-docs"] && cfg.SkipDocs != nil {
-		*skipDocs = *cfg.SkipDocs
-	}
 
-	displayWorkDir, err := filepath.Abs(*workDir)
-	if err != nil {
-		fmt.Fprintln(errorOutput, "Error: resolve work directory:", err)
-		return 1
-	}
-	var meta goversion.VersionMeta
 	options := goversion.VersionOptions{
 		WorkDir:        *workDir,
 		VersionFile:    *versionFile,
@@ -112,6 +88,14 @@ func runVersionCommand(arguments []string, output, errorOutput io.Writer) int {
 		PostBumpScript: *postBump,
 		SkipDocs:       *skipDocs,
 	}
+	applyVersionConfig(&options, cfg, loadedConfigPath, setFlags)
+
+	displayWorkDir, err := filepath.Abs(options.WorkDir)
+	if err != nil {
+		fmt.Fprintln(errorOutput, "Error: resolve work directory:", err)
+		return 1
+	}
+	var meta goversion.VersionMeta
 	if *dryRun {
 		meta, err = goversion.DryRunWithOptions(options, flags.Arg(0))
 	} else {
@@ -145,6 +129,28 @@ func runVersionCommand(arguments []string, output, errorOutput io.Writer) int {
 		}
 	}
 	return 0
+}
+
+// applyVersionConfig fills unset version CLI options from a loaded repository config.
+func applyVersionConfig(options *goversion.VersionOptions, cfg goversion.Config, configPath string, setFlags map[string]bool) {
+	if !setFlags["workdir"] && cfg.WorkDir != "" {
+		options.WorkDir = resolveConfigWorkDir(configPath, cfg.WorkDir)
+	}
+	if !setFlags["version-file"] && cfg.VersionFile != "" {
+		options.VersionFile = cfg.VersionFile
+	}
+	if !setFlags["file"] && len(cfg.Files) > 0 {
+		options.ExtraFiles = append([]string(nil), cfg.Files...)
+	}
+	if !setFlags["bump-file"] && len(cfg.BumpFiles) > 0 {
+		options.BumpFiles = append([]string(nil), cfg.BumpFiles...)
+	}
+	if !setFlags["post-bump"] && cfg.PostBump != "" {
+		options.PostBumpScript = cfg.PostBump
+	}
+	if !setFlags["skip-docs"] && cfg.SkipDocs != nil {
+		options.SkipDocs = *cfg.SkipDocs
+	}
 }
 
 // printVersionUsage writes help for the version command.

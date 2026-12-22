@@ -42,7 +42,7 @@ func TestPublishHooksLifecycleAndEnv(t *testing.T) {
 	)
 
 	var progress bytes.Buffer
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:     dir,
 		PrePublish:  "go test ./...",
 		PostPublish: "./scripts/notify.sh",
@@ -82,7 +82,7 @@ func TestPublishPrePublishFailureAbortsBeforePush(t *testing.T) {
 		publishTestCommand{name: shell, args: []string{shellFlag, "exit 1"}, env: wantEnv, out: "tests failed\n", err: errors.New("exit 1")},
 	)
 
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:     dir,
 		PrePublish:  "exit 1",
 		PostPublish: "echo should-not-run",
@@ -105,7 +105,7 @@ func TestPublishDryRunPlansHooksWithoutExecuting(t *testing.T) {
 	tag := "v1.2.3"
 	runner := preflightRunnerWithRefs(t, dir, head, tag, "git@github.com:acme/tool.git", head, head)
 
-	meta, err := publish(PublishOptions{
+	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:     dir,
 		DryRun:      true,
 		NoRelease:   true,
@@ -130,7 +130,7 @@ func TestRunPublishHookRealShellExecution(t *testing.T) {
 	dir := t.TempDir()
 	outFile := filepath.Join(dir, "env.txt")
 	var progress bytes.Buffer
-	runner := execPublishCommandRunner{ctx: context.Background(), timeout: 10 * time.Second, output: &progress}
+	runner := execPublishCommandRunner{timeout: 10 * time.Second, output: &progress}
 	meta := PublishMeta{
 		ModulePath: "example.com/acme/tool",
 		Version:    "v1.2.3",
@@ -140,7 +140,7 @@ func TestRunPublishHookRealShellExecution(t *testing.T) {
 	}
 
 	cmd := `printf '%s|%s|%s|%s|%s|%s\n' "$GOVERSION_VERSION" "$GOVERSION_TAG" "$GOVERSION_COMMIT" "$GOVERSION_BRANCH" "$GOVERSION_MODULE_PATH" "$GOVERSION_DRY_RUN" > env.txt && echo hook-ran`
-	status, err := runPublishHook("pre-publish", cmd, dir, meta, false, runner, &progress)
+	status, err := runPublishHook(context.Background(), "pre-publish", cmd, dir, meta, runner, &progress)
 	if err != nil {
 		t.Fatalf("runPublishHook returned error: %v", err)
 	}

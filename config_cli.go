@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"path/filepath"
 	"strings"
 
 	goversion "github.com/bcomnes/goversion/v2/pkg"
@@ -17,13 +18,25 @@ func visitedFlags(flags *flag.FlagSet) map[string]bool {
 }
 
 // loadCLIConfig loads an explicit config file or discovers an optional repository config file.
-func loadCLIConfig(searchDir, explicitPath string, explicitSet bool) (goversion.Config, error) {
+func loadCLIConfig(searchDir, explicitPath string, explicitSet bool) (goversion.Config, string, error) {
 	if explicitSet {
 		if strings.TrimSpace(explicitPath) == "" {
-			return goversion.Config{}, nil
+			return goversion.Config{}, "", nil
 		}
-		return goversion.LoadConfigFile(explicitPath)
+		cfg, err := goversion.LoadConfigFile(explicitPath)
+		return cfg, explicitPath, err
 	}
-	cfg, _, err := goversion.LoadConfig(searchDir)
-	return cfg, err
+	return goversion.LoadConfig(searchDir)
+}
+
+// resolveConfigWorkDir resolves a config-provided workDir relative to the config file's project root.
+func resolveConfigWorkDir(configPath, workDir string) string {
+	if workDir == "" || filepath.IsAbs(workDir) || configPath == "" {
+		return workDir
+	}
+	baseDir := filepath.Dir(configPath)
+	if filepath.Base(baseDir) == ".config" {
+		baseDir = filepath.Dir(baseDir)
+	}
+	return filepath.Join(baseDir, workDir)
 }

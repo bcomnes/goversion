@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	goversion "github.com/bcomnes/goversion/v2/pkg"
@@ -53,63 +57,13 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	if setFlags["workdir"] {
 		searchDir = *workDir
 	}
-	cfg, err := loadCLIConfig(searchDir, *configPath, setFlags["config"])
+	cfg, loadedConfigPath, err := loadCLIConfig(searchDir, *configPath, setFlags["config"])
 	if err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
 		return 1
 	}
-	if !setFlags["workdir"] {
-		if cfg.Publish.WorkDir != "" {
-			*workDir = cfg.Publish.WorkDir
-		} else if cfg.WorkDir != "" {
-			*workDir = cfg.WorkDir
-		}
-	}
-	if !setFlags["version-file"] {
-		if cfg.Publish.VersionFile != "" {
-			*versionFile = cfg.Publish.VersionFile
-		} else if cfg.VersionFile != "" {
-			*versionFile = cfg.VersionFile
-		}
-	}
-	if !setFlags["remote"] && cfg.Publish.Remote != "" {
-		*remote = cfg.Publish.Remote
-	}
-	if !setFlags["proxy"] && cfg.Publish.Proxy != "" {
-		*proxy = cfg.Publish.Proxy
-	}
-	if !setFlags["timeout"] && strings.TrimSpace(cfg.Publish.Timeout) != "" {
-		parsedTimeout, err := time.ParseDuration(cfg.Publish.Timeout)
-		if err != nil {
-			fmt.Fprintln(errorOutput, "Error:", err)
-			return 1
-		}
-		*timeout = parsedTimeout
-	}
-	if !setFlags["no-proxy"] && cfg.Publish.NoProxy != nil {
-		*noProxy = *cfg.Publish.NoProxy
-	}
-	if !setFlags["no-release"] && cfg.Publish.NoRelease != nil {
-		*noRelease = *cfg.Publish.NoRelease
-	}
-	if !setFlags["major-branch"] && cfg.Publish.MajorBranch != nil {
-		*majorBranch = *cfg.Publish.MajorBranch
-	}
-	if !setFlags["pre-publish"] && cfg.Publish.PrePublish != "" {
-		*prePublish = cfg.Publish.PrePublish
-	}
-	if !setFlags["post-publish"] && cfg.Publish.PostPublish != "" {
-		*postPublish = cfg.Publish.PostPublish
-	}
-	if !setFlags["release-asset"] && len(cfg.Publish.ReleaseAssets) > 0 {
-		releaseAssets = append(arrayFlags(nil), cfg.Publish.ReleaseAssets...)
-	}
-	if !setFlags["release-assets-dir"] && cfg.Publish.ReleaseAssetsDir != "" {
-		*releaseAssetsDir = cfg.Publish.ReleaseAssetsDir
-	}
 
-	assetsConfigured := len(releaseAssets) > 0 || strings.TrimSpace(*releaseAssetsDir) != ""
-	meta, err := goversion.Publish(goversion.PublishOptions{
+	options := goversion.PublishOptions{
 		WorkDir:          *workDir,
 		VersionFile:      *versionFile,
 		Remote:           *remote,
@@ -124,7 +78,16 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 		ReleaseAssetsDir: *releaseAssetsDir,
 		Timeout:          *timeout,
 		Progress:         errorOutput,
-	})
+	}
+	if err := applyPublishConfig(&options, cfg, loadedConfigPath, setFlags); err != nil {
+		fmt.Fprintln(errorOutput, "Error:", err)
+		return 1
+	}
+
+	assetsConfigured := len(options.ReleaseAssets) > 0 || strings.TrimSpace(options.ReleaseAssetsDir) != ""
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	meta, err := goversion.PublishContext(ctx, options)
 	if err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
 		return 1
@@ -133,7 +96,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 		fmt.Fprintln(errorOutput, "Warning:", warning)
 	}
 
-	if *dryRun {
+	if options.DryRun {
 		fmt.Fprintln(output, "Publish dry run successful; no remote state was changed.")
 	} else {
 		fmt.Fprintln(output, "Go module published successfully!")
@@ -143,15 +106,60 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	fmt.Fprintf(output, "Tag:     %s\n", meta.Tag)
 	fmt.Fprintf(output, "Commit:  %s\n", meta.HeadCommit)
 	fmt.Fprintf(output, "Remote:  %s\n", meta.Remote)
-	printHookStep(output, "Pre", meta.PrePublishStatus, *prePublish)
+	printHookStep(output, "Pre", meta.PrePublishStatus, options.PrePublish)
 	printPublishStep(output, "Branch", meta.BranchStatus, "publish branch", "published", "already current")
 	printPublishStep(output, "Tag", meta.TagStatus, "publish tag", "published", "already current")
 	printReleaseStep(output, meta)
 	printReleaseAssetsStep(output, meta, assetsConfigured)
-	printProxyStep(output, meta, *proxy)
+	printProxyStep(output, meta, options.Proxy)
 	printPublishStep(output, "Major", meta.MajorBranchStatus, "publish "+meta.MajorBranch, "published "+meta.MajorBranch, meta.MajorBranch+" already current")
-	printHookStep(output, "Post", meta.PostPublishStatus, *postPublish)
+	printHookStep(output, "Post", meta.PostPublishStatus, options.PostPublish)
 	return 0
+}
+
+// applyPublishConfig fills unset publish CLI options from a loaded repository config.
+func applyPublishConfig(options *goversion.PublishOptions, cfg goversion.Config, configPath string, setFlags map[string]bool) error {
+	if !setFlags["workdir"] && cfg.WorkDir != "" {
+		options.WorkDir = resolveConfigWorkDir(configPath, cfg.WorkDir)
+	}
+	if !setFlags["version-file"] && cfg.VersionFile != "" {
+		options.VersionFile = cfg.VersionFile
+	}
+	if !setFlags["remote"] && cfg.Publish.Remote != "" {
+		options.Remote = cfg.Publish.Remote
+	}
+	if !setFlags["proxy"] && cfg.Publish.Proxy != "" {
+		options.Proxy = cfg.Publish.Proxy
+	}
+	if !setFlags["timeout"] && strings.TrimSpace(cfg.Publish.Timeout) != "" {
+		parsedTimeout, err := time.ParseDuration(cfg.Publish.Timeout)
+		if err != nil {
+			return err
+		}
+		options.Timeout = parsedTimeout
+	}
+	if !setFlags["no-proxy"] && cfg.Publish.NoProxy != nil {
+		options.NoProxy = *cfg.Publish.NoProxy
+	}
+	if !setFlags["no-release"] && cfg.Publish.NoRelease != nil {
+		options.NoRelease = *cfg.Publish.NoRelease
+	}
+	if !setFlags["major-branch"] && cfg.Publish.MajorBranch != nil {
+		options.MajorBranch = *cfg.Publish.MajorBranch
+	}
+	if !setFlags["pre-publish"] && cfg.Publish.PrePublish != "" {
+		options.PrePublish = cfg.Publish.PrePublish
+	}
+	if !setFlags["post-publish"] && cfg.Publish.PostPublish != "" {
+		options.PostPublish = cfg.Publish.PostPublish
+	}
+	if !setFlags["release-asset"] && len(cfg.Publish.ReleaseAssets) > 0 {
+		options.ReleaseAssets = append([]string(nil), cfg.Publish.ReleaseAssets...)
+	}
+	if !setFlags["release-assets-dir"] && cfg.Publish.ReleaseAssetsDir != "" {
+		options.ReleaseAssetsDir = cfg.Publish.ReleaseAssetsDir
+	}
+	return nil
 }
 
 // printPublishStep formats the status of a Git publication step.

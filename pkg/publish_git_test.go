@@ -1,6 +1,7 @@
 package goversion
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,7 +14,7 @@ func TestValidatePublishGitRefsRejectsNonFastForward(t *testing.T) {
 	meta := PublishMeta{Remote: "origin", Branch: "main", Tag: "v1.2.3", HeadCommit: "head"}
 	state := publishGitState{remoteBranchCommit: "other", remoteTagCommit: "head"}
 
-	err := validatePublishGitRefs(t.TempDir(), &meta, state, runner)
+	err := validatePublishGitRefs(context.Background(), t.TempDir(), &meta, state, runner)
 	if err == nil || !strings.Contains(err.Error(), "validate Git ref publication") || !strings.Contains(err.Error(), "non-fast-forward") {
 		t.Fatalf("expected non-fast-forward dry-run error, got %v", err)
 	}
@@ -81,7 +82,7 @@ func TestPublishGitCheckpoints(t *testing.T) {
 				runner.commands = append(runner.commands, remoteTagCommand(tag, head), remoteBranchCommand(head))
 			}
 
-			meta, err := publish(PublishOptions{WorkDir: dir, NoRelease: true, NoProxy: true}, runner)
+			meta, err := publish(context.Background(), PublishOptions{WorkDir: dir, NoRelease: true, NoProxy: true}, runner)
 			if test.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 					t.Fatalf("expected error containing %q, got %v", test.wantErr, err)
