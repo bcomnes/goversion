@@ -45,6 +45,9 @@ func seedPublishProxy(ctx context.Context, moduleDir, proxy string, meta *Publis
 		meta.ProxyStatus = PublishStepSkipped
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	moduleCache, err := runner.TempDir("goversion-modcache-")
 	if err != nil {

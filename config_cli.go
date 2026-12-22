@@ -23,8 +23,12 @@ func loadCLIConfig(searchDir, explicitPath string, explicitSet bool) (goversion.
 		if strings.TrimSpace(explicitPath) == "" {
 			return goversion.Config{}, "", nil
 		}
-		cfg, err := goversion.LoadConfigFile(explicitPath)
-		return cfg, explicitPath, err
+		absPath, err := filepath.Abs(explicitPath)
+		if err != nil {
+			return goversion.Config{}, "", err
+		}
+		cfg, err := goversion.LoadConfigFile(absPath)
+		return cfg, absPath, err
 	}
 	return goversion.LoadConfig(searchDir)
 }

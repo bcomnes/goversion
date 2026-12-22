@@ -2,13 +2,24 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	goversion "github.com/bcomnes/goversion/v2/pkg"
 )
+
+func TestPrintProxyStepDefaultsEmptyProxy(t *testing.T) {
+	var output bytes.Buffer
+	printProxyStep(&output, goversion.PublishMeta{ProxyStatus: goversion.PublishStepCompleted}, "")
+	if !strings.Contains(output.String(), "seeded https://proxy.golang.org") {
+		t.Fatalf("unexpected proxy output: %s", output.String())
+	}
+}
 
 func TestCLIPublishHelp(t *testing.T) {
 	out, err := runCLI([]string{"publish", "-help"})

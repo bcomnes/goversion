@@ -1,11 +1,54 @@
 package goversion
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestPublishGitHubCanceledContext(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		context func() (context.Context, context.CancelFunc)
+		want    error
+	}{
+		{name: "canceled", context: func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		}, want: context.Canceled},
+		{name: "deadline exceeded", context: func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}, want: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := test.context()
+			defer cancel()
+			if err := preflightGitHubReleaseAuth(ctx, "", "git@example.com:acme/tool.git", nil); !errors.Is(err, test.want) {
+				t.Fatalf("preflight error = %v, want %v", err, test.want)
+			}
+			for _, opts := range []githubReleaseOptions{{}, {assetsConfigured: true}, {authVerified: true}, {dryRun: true}} {
+				meta := PublishMeta{ReleaseStatus: PublishStepPending, ReleaseAssetsStatus: PublishStepPending}
+				var progress bytes.Buffer
+				opts.progress = &progress
+				err := publishGitHubRelease(ctx, "", "git@example.com:acme/tool.git", &meta, nil, opts)
+				if !errors.Is(err, test.want) {
+					t.Fatalf("options %+v: error = %v, want %v", opts, err, test.want)
+				}
+				if meta.ReleaseStatus != PublishStepPending || meta.ReleaseAssetsStatus != PublishStepPending || len(meta.Warnings) != 0 || progress.Len() != 0 {
+					t.Fatalf("canceled release changed state: meta=%+v progress=%q", meta, progress.String())
+				}
+			}
+			meta := PublishMeta{ReleaseStatus: PublishStepPending, ReleaseAssetsStatus: PublishStepPending}
+			if err := publishGitHubRelease(ctx, "", "", &meta, nil, githubReleaseOptions{disabled: true}); err != nil || meta.ReleaseStatus != PublishStepSkipped || meta.ReleaseAssetsStatus != PublishStepSkipped {
+				t.Fatalf("disabled release: error=%v meta=%+v", err, meta)
+			}
+		})
+	}
+}
 
 func TestPublishGitHubUnavailable(t *testing.T) {
 	tests := []struct {

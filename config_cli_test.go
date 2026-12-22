@@ -9,6 +9,31 @@ import (
 	"testing"
 )
 
+func TestLoadCLIConfigExplicitRelativePath(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "goversion.json")
+	if err := os.WriteFile(configPath, []byte(`{"workDir":"module"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relativePath, err := filepath.Rel(cwd, configPath)
+	if err != nil {
+		t.Skipf("cannot express config path relative to working directory: %v", err)
+	}
+	_, loadedPath, err := loadCLIConfig(".", relativePath, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedPath != configPath {
+		t.Fatalf("loaded path = %q, want %q", loadedPath, configPath)
+	}
+	if got, want := resolveConfigWorkDir(loadedPath, "module"), filepath.Join(filepath.Dir(configPath), "module"); got != want {
+		t.Fatalf("resolved workdir = %q, want %q", got, want)
+	}
+}
+
 func TestCLIVersionUsesDotConfigAndAllowsOverrides(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git is not available")

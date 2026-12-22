@@ -42,6 +42,40 @@ func TestPlanPublishProxy(t *testing.T) {
 	}
 }
 
+func TestSeedPublishProxyCanceledContext(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		context func() (context.Context, context.CancelFunc)
+		want    error
+	}{
+		{name: "canceled", context: func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx, cancel
+		}, want: context.Canceled},
+		{name: "deadline exceeded", context: func() (context.Context, context.CancelFunc) {
+			return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		}, want: context.DeadlineExceeded},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := test.context()
+			defer cancel()
+			meta := proxyTestMeta()
+			var progress bytes.Buffer
+			err := seedPublishProxy(ctx, "", "https://proxy.example", &meta, nil, &progress, false)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error = %v, want %v", err, test.want)
+			}
+			if meta.ProxyStatus != PublishStepPending || progress.Len() != 0 {
+				t.Fatalf("canceled proxy changed state: meta=%+v progress=%q", meta, progress.String())
+			}
+			if err := seedPublishProxy(ctx, "", "https://proxy.example", &meta, nil, nil, true); err != nil || meta.ProxyStatus != PublishStepSkipped {
+				t.Fatalf("disabled proxy: error=%v meta=%+v", err, meta)
+			}
+		})
+	}
+}
+
 func TestSeedPublishProxy(t *testing.T) {
 	runner := &publishTestRunner{t: t, commands: []publishTestCommand{
 		proxyTestCommand(`{"Path":"example.com/acme/tool","Version":"v1.2.3","Info":"/tmp/cache/v1.2.3.info","Sum":"h1:module","GoModSum":"h1:gomod","Origin":{"VCS":"git","URL":"https://example.com/acme/tool","Hash":"abc123","Ref":"refs/tags/v1.2.3"}}`, nil),

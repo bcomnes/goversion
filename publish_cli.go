@@ -204,6 +204,9 @@ func printReleaseStep(output io.Writer, meta goversion.PublishMeta) {
 
 // printProxyStep reports proxy seeding status and the resulting documentation URL.
 func printProxyStep(output io.Writer, meta goversion.PublishMeta, proxy string) {
+	if proxy == "" {
+		proxy = "https://proxy.golang.org"
+	}
 	detail := string(meta.ProxyStatus)
 	switch meta.ProxyStatus {
 	case goversion.PublishStepPlanned:
