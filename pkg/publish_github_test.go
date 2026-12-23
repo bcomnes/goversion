@@ -233,8 +233,19 @@ func TestResumeGitHubDraft(t *testing.T) {
 		runner := &publishTestRunner{t: t, commands: commands}
 		meta := PublishMeta{Tag: tag, ReleaseStatus: PublishStepPending}
 		opts := githubReleaseOptions{assetsConfigured: true, resolvedAssets: []string{"app.tar.gz"}}
+		var events []ReleaseAssetUploadProgress
+		opts.onAssetUpload = func(event ReleaseAssetUploadProgress) {
+			if calls := len(runner.calls); calls != len(events) {
+				t.Fatalf("got %d command calls at upload event %+v, want %d", calls, event, len(events))
+			}
+			events = append(events, event)
+		}
 		err := reuseGitHubRelease(context.Background(), t.TempDir(), repo, &meta, runner, opts, []byte(`{"url":"`+releaseURL+`","isDraft":true}`))
 		runner.done()
+		if len(events) != 2 || events[0] != (ReleaseAssetUploadProgress{AssetCount: 1}) ||
+			events[1] != (ReleaseAssetUploadProgress{AssetCount: 1, Done: true, Err: err}) {
+			t.Fatalf("unexpected upload events: %+v", events)
+		}
 		if fail {
 			if err == nil || !strings.Contains(err.Error(), "upload GitHub release assets") || meta.ReleaseStatus != PublishStepPending {
 				t.Fatalf("failed upload must not publish: meta=%+v err=%v", meta, err)

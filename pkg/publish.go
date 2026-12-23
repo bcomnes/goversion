@@ -93,6 +93,20 @@ type PublishOptions struct {
 	// Progress receives status messages and live stdout and stderr from external commands.
 	// Writes are best effort. It may be nil to disable progress and command output.
 	Progress io.Writer
+	// OnReleaseAssetUpload receives synchronous start and finish events for an
+	// actual asset upload and replaces its text status in Progress.
+	// Dry runs and skipped or reused uploads do not emit events.
+	OnReleaseAssetUpload func(ReleaseAssetUploadProgress)
+}
+
+// ReleaseAssetUploadProgress describes the lifecycle of a batch asset upload.
+type ReleaseAssetUploadProgress struct {
+	// AssetCount is the number of files submitted to gh for upload.
+	AssetCount int
+	// Done is true when the upload command has returned.
+	Done bool
+	// Err is the upload error, if any, and is set only on the final event.
+	Err error
 }
 
 // PublishMeta describes the module release and the state of each publish step.
@@ -489,6 +503,7 @@ func publish(ctx context.Context, options PublishOptions, runner publishCommandR
 		assetsConfigured: assetsConfigured,
 		resolvedAssets:   resolvedAssets,
 		progress:         options.Progress,
+		onAssetUpload:    options.OnReleaseAssetUpload,
 	}); err != nil {
 		return meta, err
 	}

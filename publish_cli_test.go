@@ -3,15 +3,59 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	goversion "github.com/bcomnes/goversion/v2/pkg"
 )
+
+func TestReleaseAssetUploadReporter(t *testing.T) {
+	t.Run("terminal", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var output bytes.Buffer
+			reporter := &releaseAssetUploadReporter{output: &output, interactive: true}
+			reporter.report(goversion.ReleaseAssetUploadProgress{AssetCount: 1})
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			_, _ = reporter.Write([]byte("gh diagnostic\n"))
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			reporter.report(goversion.ReleaseAssetUploadProgress{AssetCount: 1, Done: true, Err: errors.New("upload failed")})
+			time.Sleep(time.Second)
+
+			want := "==> Uploading 1 GitHub Release asset...\n\r|\r \rgh diagnostic\n\r/\r \r"
+			if got := output.String(); got != want {
+				t.Fatalf("got output %q, want %q", got, want)
+			}
+		})
+	})
+
+	t.Run("logs", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var output bytes.Buffer
+			reporter := newReleaseAssetUploadReporter(&output)
+			reporter.report(goversion.ReleaseAssetUploadProgress{AssetCount: 2})
+			time.Sleep(5 * time.Second)
+			synctest.Wait()
+			reporter.report(goversion.ReleaseAssetUploadProgress{AssetCount: 2, Done: true})
+			time.Sleep(5 * time.Second)
+
+			want := "==> Uploading 2 GitHub Release assets...\n" +
+				"==> Still uploading 2 GitHub Release assets (5s elapsed)...\n" +
+				"==> Uploaded 2 GitHub Release assets\n"
+			if got := output.String(); got != want {
+				t.Fatalf("got output %q, want %q", got, want)
+			}
+		})
+	})
+}
 
 func TestPrintProxyStepDefaultsEmptyProxy(t *testing.T) {
 	var output bytes.Buffer
