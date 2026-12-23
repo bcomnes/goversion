@@ -103,10 +103,14 @@ func TestPublishUploadsReleaseAssets(t *testing.T) {
 		publishTestCommand{name: "gh", args: []string{"release", "edit", tag, "--repo", "github.com/acme/tool", "--draft=false", "--verify-tag"}, out: releaseURL + "\n"},
 	)
 
+	var events []ReleaseAssetUploadProgress
 	meta, err := publish(context.Background(), PublishOptions{
 		WorkDir:          dir,
 		NoProxy:          true,
 		ReleaseAssetsDir: "dist",
+		OnReleaseAssetUpload: func(event ReleaseAssetUploadProgress) {
+			events = append(events, event)
+		},
 	}, runner)
 	if err != nil {
 		t.Fatalf("publish returned error: %v", err)
@@ -118,6 +122,10 @@ func TestPublishUploadsReleaseAssets(t *testing.T) {
 	wantAssets := []string{filepath.Join("dist", "SHA256SUMS.txt"), filepath.Join("dist", "tool_1.2.3.tar.gz")}
 	if !reflect.DeepEqual(meta.ReleaseAssets, wantAssets) {
 		t.Fatalf("got ReleaseAssets=%v, want %v", meta.ReleaseAssets, wantAssets)
+	}
+	wantEvents := []ReleaseAssetUploadProgress{{AssetCount: 2}, {AssetCount: 2, Done: true}}
+	if !reflect.DeepEqual(events, wantEvents) {
+		t.Fatalf("got upload events %+v, want %+v", events, wantEvents)
 	}
 }
 

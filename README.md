@@ -425,6 +425,8 @@ Use repeatable `-release-asset <path-or-glob>` flags or `-release-assets-dir <di
 When release assets are configured and `-no-release` is not set, `goversion publish` verifies `gh` availability and authentication before running `-pre-publish` so missing GitHub auth fails early rather than after a local build.
 Assets are resolved after `-pre-publish` completes and before `git push`, so missing artifacts abort cleanly before remote state changes.
 Duplicate asset paths are deduplicated automatically, while distinct paths with colliding basenames are rejected.
+During an upload, the CLI shows the asset count on stderr with a spinner in a terminal or elapsed-time updates every five seconds in logs.
+Go callers can use `PublishOptions.OnReleaseAssetUpload` to receive structured start and finish events.
 Asset uploads are skipped under `-no-release` and previewed under `-dry` (warning without failing if assets have not been built yet).
 
 #### Repository configuration file

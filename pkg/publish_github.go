@@ -26,6 +26,7 @@ type githubReleaseOptions struct {
 	assetsDir        string
 	resolvedAssets   []string
 	progress         io.Writer
+	onAssetUpload    func(ReleaseAssetUploadProgress)
 }
 
 // preflightGitHubReleaseAuth verifies that gh is installed and authenticated for remoteURL.
@@ -311,8 +312,17 @@ func finalizeGitHubReleaseAssets(ctx context.Context, workDir, repo string, meta
 		meta.ReleaseAssetsStatus = PublishStepPlanned
 		return nil
 	}
-	publishProgress(opts.progress, "Uploading GitHub Release assets")
-	return uploadGitHubReleaseAssets(ctx, workDir, repo, opts.resolvedAssets, meta, runner)
+	if opts.onAssetUpload == nil {
+		publishProgress(opts.progress, "Uploading GitHub Release assets")
+		return uploadGitHubReleaseAssets(ctx, workDir, repo, opts.resolvedAssets, meta, runner)
+	}
+
+	event := ReleaseAssetUploadProgress{AssetCount: len(opts.resolvedAssets)}
+	opts.onAssetUpload(event)
+	event.Err = uploadGitHubReleaseAssets(ctx, workDir, repo, opts.resolvedAssets, meta, runner)
+	event.Done = true
+	opts.onAssetUpload(event)
+	return event.Err
 }
 
 // uploadGitHubReleaseAssets uploads resolved release assets to the GitHub Release using gh.

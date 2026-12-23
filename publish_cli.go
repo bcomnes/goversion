@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -72,6 +73,7 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 		return 1
 	}
 
+	uploadReporter := newReleaseAssetUploadReporter(errorOutput)
 	options := goversion.PublishOptions{
 		Tag:                   *tag,
 		WorkDir:               *workDir,
@@ -90,7 +92,8 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 		ReleaseAssets:         releaseAssets,
 		ReleaseAssetsDir:      *releaseAssetsDir,
 		Timeout:               *timeout,
-		Progress:              errorOutput,
+		Progress:              uploadReporter,
+		OnReleaseAssetUpload:  uploadReporter.report,
 	}
 	if err := applyPublishConfig(&options, cfg, loadedConfigPath, setFlags); err != nil {
 		fmt.Fprintln(errorOutput, "Error:", err)
@@ -130,6 +133,102 @@ func runPublishCommand(arguments []string, output, errorOutput io.Writer) int {
 	printPublishStep(output, "Major", meta.MajorBranchStatus, "publish "+meta.MajorBranch, "published "+meta.MajorBranch, meta.MajorBranch+" already current")
 	printHookStep(output, "Post", meta.PostPublishStatus, options.PostPublish)
 	return 0
+}
+
+type releaseAssetUploadReporter struct {
+	output         io.Writer
+	interactive    bool
+	mu             sync.Mutex
+	spinnerVisible bool
+	partialLine    bool
+	stop           func()
+}
+
+// newReleaseAssetUploadReporter enables animation when stderr is a terminal device.
+func newReleaseAssetUploadReporter(output io.Writer) *releaseAssetUploadReporter {
+	reporter := &releaseAssetUploadReporter{output: output}
+	if file, ok := output.(*os.File); ok && os.Getenv("TERM") != "dumb" {
+		info, err := file.Stat()
+		reporter.interactive = err == nil && info.Mode()&os.ModeCharDevice != 0
+	}
+	return reporter
+}
+
+// Write serializes command output and upload status lines to stderr.
+func (reporter *releaseAssetUploadReporter) Write(data []byte) (int, error) {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	reporter.clearSpinner()
+	n, err := reporter.output.Write(data)
+	if n > 0 {
+		reporter.partialLine = data[n-1] != '\n'
+	}
+	return n, err
+}
+
+// clearSpinner erases the transient frame while the caller holds mu.
+func (reporter *releaseAssetUploadReporter) clearSpinner() {
+	if reporter.spinnerVisible {
+		fmt.Fprint(reporter.output, "\r \r")
+		reporter.spinnerVisible = false
+	}
+}
+
+// showSpinner draws a frame only when it can be erased without touching command output.
+func (reporter *releaseAssetUploadReporter) showSpinner(frame byte) {
+	reporter.mu.Lock()
+	defer reporter.mu.Unlock()
+	if !reporter.partialLine {
+		fmt.Fprintf(reporter.output, "\r%c", frame)
+		reporter.spinnerVisible = true
+	}
+}
+
+// report displays upload status with a terminal spinner or periodic log lines.
+func (reporter *releaseAssetUploadReporter) report(event goversion.ReleaseAssetUploadProgress) {
+	count := event.AssetCount
+	if event.Done {
+		reporter.stop()
+		if event.Err == nil {
+			fmt.Fprintf(reporter, "==> Uploaded %d GitHub Release %s\n", count, pluralizeAsset(count))
+		}
+		return
+	}
+
+	fmt.Fprintf(reporter, "==> Uploading %d GitHub Release %s...\n", count, pluralizeAsset(count))
+	started := time.Now()
+	interval := 5 * time.Second
+	if reporter.interactive {
+		interval = 120 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		const frames = `|/-\`
+		frame := 0
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if reporter.interactive {
+					reporter.showSpinner(frames[frame])
+					frame = (frame + 1) % len(frames)
+				} else {
+					fmt.Fprintf(reporter, "==> Still uploading %d GitHub Release %s (%s elapsed)...\n", count, pluralizeAsset(count), time.Since(started).Truncate(time.Second))
+				}
+			}
+		}
+	}()
+	reporter.stop = func() {
+		ticker.Stop()
+		close(stop)
+		<-stopped
+		reporter.mu.Lock()
+		defer reporter.mu.Unlock()
+		reporter.clearSpinner()
+	}
 }
 
 // applyPublishConfig fills unset publish CLI options from a loaded repository config.
